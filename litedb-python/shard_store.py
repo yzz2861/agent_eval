@@ -29,6 +29,7 @@ from storage_engine import WriteOp
 # with printable chars), so any replica — including a NEW leader after a leadership change — has the
 # prepared writes and the conflict information. This is the Percolator / CockroachDB intent model.
 _INTENT_PREFIX = "\x00__intent__\x00"
+_INTENT_NAMESPACE_END = _INTENT_PREFIX[:-1] + chr(ord(_INTENT_PREFIX[-1]) + 1)
 
 
 class ShardStore:
@@ -52,10 +53,8 @@ class ShardStore:
 
     def _recover_max_ts(self) -> int:
         mx = 0
-        for k, _v in self.engine.scan("", _HI_CHAR):
-            if k.startswith(_INTENT_PREFIX):
-                continue
-            ts = _ts_from_version_key(k)
+        for key, _value in self.engine.scan(_INTENT_NAMESPACE_END, _HI_CHAR):
+            ts = _ts_from_version_key(key)
             if ts > mx:
                 mx = ts
         return mx
@@ -133,21 +132,41 @@ class ShardStore:
             return None if v == TOMBSTONE else v
         return None
 
-    def scan(self, lo_user: str, hi_user: str, read_ts: int) -> list[tuple[str, str]]:
+    def scan(
+        self,
+        lo_user: str,
+        hi_user: str,
+        read_ts: int | None = None,
+        limit: int | None = None,
+    ) -> list[tuple[str, str]]:
+        if limit is not None and limit <= 0:
+            return []
+        if read_ts is None:
+            read_ts = self.snapshot_ts()
+
+        scan_lo = max(lo_user, _INTENT_NAMESPACE_END)
+        scan_hi = hi_user + _HI_CHAR
+        if scan_lo > scan_hi:
+            return []
+
         out: list[tuple[str, str]] = []
-        cur = None
+        current_user: str | None = None
         resolved = False
-        for k, v in self.engine.scan(lo_user, hi_user + _HI_CHAR):
-            uk = _user_key_from_version_key(k)
-            ts = _ts_from_version_key(k)
-            if uk != cur:
-                cur = uk
+        for physical_key, value in self.engine.scan(scan_lo, scan_hi):
+            if physical_key.startswith(_INTENT_PREFIX):
+                continue
+            user_key = _user_key_from_version_key(physical_key)
+            commit_ts = _ts_from_version_key(physical_key)
+            if user_key != current_user:
+                current_user = user_key
                 resolved = False
-            if resolved or ts > read_ts:
+            if resolved or commit_ts > read_ts:
                 continue
             resolved = True
-            if v != TOMBSTONE:
-                out.append((uk, v))
+            if value != TOMBSTONE:
+                out.append((user_key, value))
+                if limit is not None and len(out) >= limit:
+                    break
         return out
 
     def newest_committed_ts(self, key: str) -> int:

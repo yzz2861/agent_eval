@@ -29,7 +29,12 @@ class StorageEngine(ABC):
         """Point lookup; None if absent or deleted."""
 
     @abstractmethod
-    def scan(self, start_key: str, end_key: str) -> Iterator[tuple[str, str]]:
+    def scan(
+        self,
+        start_key: str,
+        end_key: str,
+        limit: Optional[int] = None,
+    ) -> Iterator[tuple[str, str]]:
         """Ordered range scan over [start_key, end_key] (lexicographic)."""
 
     @abstractmethod

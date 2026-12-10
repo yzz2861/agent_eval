@@ -37,9 +37,11 @@ CONCEPT:
 """
 
 import glob
+import heapq
 import os
 import sys
 import threading
+from itertools import groupby
 from typing import Iterator
 
 # Register numbered source files under short module names
@@ -203,47 +205,52 @@ class LSMEngine(StorageEngine):
 
         return None  # key not found anywhere
 
-    def scan(self, start_key: str, end_key: str) -> Iterator[tuple[str, str]]:
+    def scan(
+        self,
+        start_key: str,
+        end_key: str,
+        limit: int | None = None,
+    ) -> Iterator[tuple[str, str]]:
         """
         Range scan across all levels.
-        Uses a merge-heap to merge sorted iterators from all sources.
+        Lazily merges sorted iterators from all sources, newest source first for duplicate keys.
         Returns only live (non-deleted) keys.
         """
+        if limit is not None and limit <= 0:
+            return
         with self._lock:
-            # MemTable items (sorted)
-            mem_items = [
-                (k, v, 0)  # (key, value, source_priority)
-                for k, v in self._memtable.scan(start_key, end_key)
+            sources: list[tuple[Iterator[tuple[str, str]], int]] = [
+                (self._memtable.scan(start_key, end_key), 0),
             ]
-
-            # Level-0 SSTables (newer = higher priority = lower number)
-            sst_iters = []
             priority = 1
             for sst in reversed(self._levels[0]):
-                for k, v in sst.scan(start_key, end_key):
-                    sst_iters.append((k, v, priority))
+                sources.append((sst.scan(start_key, end_key), priority))
                 priority += 1
-
-            # Level-1 SSTables
             for sst in reversed(self._levels[1]):
-                for k, v in sst.scan(start_key, end_key):
-                    sst_iters.append((k, v, priority))
+                sources.append((sst.scan(start_key, end_key), priority))
                 priority += 1
 
-            # Merge all sources: for each key, keep the value from the
-            # source with the lowest priority number (most recent)
-            all_items = mem_items + sst_iters
-            # Group by key, keep lowest priority (most recent)
-            seen: dict[str, tuple[str, int]] = {}
-            for k, v, p in all_items:
-                if k not in seen or p < seen[k][1]:
-                    seen[k] = (v, p)
+            def tagged(source: Iterator[tuple[str, str]], source_priority: int):
+                for key, value in source:
+                    yield key, value, source_priority
 
-            # Yield live keys in sorted order
-            for k in sorted(seen.keys()):
-                v, _ = seen[k]
-                if v != TOMBSTONE:
-                    yield k, v
+            streams = [tagged(source, source_priority) for source, source_priority in sources]
+            entries = heapq.merge(*streams, key=lambda item: item[0])
+            live_count = 0
+            try:
+                for key, group in groupby(entries, key=lambda item: item[0]):
+                    _key, value, _priority = min(group, key=lambda item: item[2])
+                    if value != TOMBSTONE:
+                        yield key, value
+                        live_count += 1
+                        if limit is not None and live_count >= limit:
+                            return
+            finally:
+                entries.close()
+                for stream in streams:
+                    stream.close()
+                for source, _source_priority in sources:
+                    source.close()
 
     # ------------------------------------------------------------------ #
     #  Flush: MemTable → SSTable                                          #

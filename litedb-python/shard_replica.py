@@ -140,9 +140,15 @@ class ShardReplica:
         rts = read_ts if read_ts is not None else self.store.snapshot_ts()
         return self.store.read(key, rts)
 
-    def scan(self, lo: str, hi: str, read_ts: Optional[int] = None) -> list[tuple[str, str]]:
+    def scan(
+        self,
+        lo: str,
+        hi: str,
+        read_ts: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> list[tuple[str, str]]:
         rts = read_ts if read_ts is not None else self.store.snapshot_ts()
-        return self.store.scan(lo, hi, rts)
+        return self.store.scan(lo, hi, rts, limit=limit)
 
     def status(self) -> dict:
         return self.raft.status()

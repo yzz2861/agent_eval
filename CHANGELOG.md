@@ -9,6 +9,11 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `shard_store.py` isolates persisted 2PC intent records from business snapshot scans, adds bounded `limit` paging, and keeps intents recoverable after restart for locking and transaction recovery.
+- `lsm_engine.py` streams and merges range sources lazily so a first page stops after the requested live entries instead of materializing the whole range; `sstable.py` uses dense index offsets for exact bounded seeks.
+
 ---
 
 ## [1.0.0] — 2026-05-02

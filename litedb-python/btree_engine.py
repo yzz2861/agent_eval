@@ -56,8 +56,11 @@ class BTreeEngine(StorageEngine):
     def get(self, key: str):
         return self._tree.get(key)
 
-    def scan(self, start_key: str, end_key: str):
-        return self._tree.scan(start_key, end_key)
+    def scan(self, start_key: str, end_key: str, limit: int | None = None):
+        for index, item in enumerate(self._tree.scan(start_key, end_key)):
+            if limit is not None and index >= limit:
+                break
+            yield item
 
     def flush(self) -> None:
         pass  # nothing buffered: writes are already durable in the WAL and applied to the tree

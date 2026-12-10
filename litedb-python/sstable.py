@@ -41,11 +41,12 @@ import json
 import os
 import struct
 import zlib
+from bisect import bisect_left
 from typing import Iterator
 
 TOMBSTONE = "__DELETED__"
 MAGIC = b"LITEDB01"  # 8-byte magic number to identify our files
-INDEX_INTERVAL = 16  # write an index entry every 16 data entries
+INDEX_INTERVAL = 1  # index every key so bounded scans can seek to the first candidate
 
 
 class BloomFilter:
@@ -255,13 +256,19 @@ class SSTableReader:
         Range scan: yield all (key, value) pairs in [start_key, end_key].
         Uses sparse index to find start position.
         """
-        # Find best starting offset
-        start_offset = 0
-        for idx_key, idx_offset in self._index:
-            if idx_key <= start_key:
-                start_offset = idx_offset
-            else:
-                break
+        index_keys = [index_key for index_key, _index_offset in self._index]
+        if self._index and len(self._index) == self._entry_count:
+            start_position = bisect_left(index_keys, start_key)
+            if start_position >= len(self._index):
+                return
+            start_offset = self._index[start_position][1]
+        else:
+            start_offset = 0
+            for index_key, index_offset in self._index:
+                if index_key <= start_key:
+                    start_offset = index_offset
+                else:
+                    break
 
         with open(self.path, "rb") as f:
             f.seek(start_offset)
