@@ -209,12 +209,64 @@ class RarFile:
             names.append(f.filename)
         return names
 
-    def infolist(self) -> Sequence[RarInfo]:
+    def infolist(self, include_versions: bool = False, *,
+                 versions: bool | None = None, all_versions: bool | None = None,
+                 history: bool | None = None,
+                 include_history: bool | None = None,
+                 all: bool | None = None) -> Sequence[RarInfo]:
         """Return RarInfo objects for all files/directories in archive.
+
+        Old versions are excluded by default, matching the archive's normal
+        current-file listing.  Pass ``include_versions=True`` (also available
+        as ``versions=True`` or ``all_versions=True``) to get every file
+        record in archive order.  This only uses already parsed headers.
+        """
+        if versions is not None:
+            include_versions = include_versions or versions
+        if all_versions is not None:
+            include_versions = include_versions or all_versions
+        if history is not None:
+            include_versions = include_versions or history
+        if include_history is not None:
+            include_versions = include_versions or include_history
+        if all is not None:
+            include_versions = include_versions or all
+        if self._file_parser is None:
+            return []
+        return self._file_parser.filelist(include_versions)
+
+    def versioned_infolist(self) -> Sequence[RarInfo]:
+        """Return all file records, including old versions.
         """
         if self._file_parser is None:
             return []
-        return self._file_parser.infolist()
+        return self._file_parser.filelist(True)
+
+    def all_infolist(self) -> Sequence[RarInfo]:
+        """Alias for :meth:`versioned_infolist`.
+        """
+        return self.versioned_infolist()
+
+    def versionlist(self, name: str | Path | None = None) -> Sequence[RarInfo]:
+        """Return known versions of *name*, oldest first.
+
+        With no *name*, return all historical records in archive order.
+        """
+        assert self._file_parser is not None
+        return self._file_parser.versionlist(name)
+
+    def list_versions(self, name: str | Path | None = None) -> Sequence[RarInfo]:
+        """Alias for :meth:`versionlist`."""
+        return self.versionlist(name)
+
+    def versions(self, name: str | Path | None = None) -> Sequence[RarInfo]:
+        """Alias for :meth:`versionlist`."""
+        return self.versionlist(name)
+
+    def historylist(self) -> Sequence[RarInfo]:
+        """Return old file-version records in archive order."""
+        assert self._file_parser is not None
+        return self._file_parser.versionlist(None)
 
     def volumelist(self) -> Sequence[PathLike | FileLike]:
         """Returns filenames of archive volumes.
@@ -226,13 +278,19 @@ class RarFile:
             return []
         return self._file_parser.volumelist()
 
-    def getinfo(self, name: str | Path | RarInfo) -> RarInfo:
+    def getinfo(self, name: str | Path | RarInfo,
+                version: int | str | None = None) -> RarInfo:
         """Return RarInfo for file.
+
+        ``version`` selects a historical version.  When an :class:`RarInfo`
+        instance is passed, its header identity is verified instead of looking
+        it up again by filename.
         """
         assert self._file_parser is not None
-        return self._file_parser.getinfo(name)
+        return self._file_parser.getinfo(name, version)
 
-    def getinfo_orig(self, name: str | Path | RarInfo) -> RarInfo:
+    def getinfo_orig(self, name: str | Path | RarInfo,
+                     version: int | str | None = None) -> RarInfo:
         """Return RarInfo for file source.
 
         RAR5: if name is hard-linked or copied file,
@@ -241,9 +299,15 @@ class RarFile:
         .. versionadded:: 4.1
         """
         assert self._file_parser is not None
-        return self._file_parser.getinfo_orig(name)
+        return self._file_parser.getinfo_orig(name, version)
 
-    def open(self, name: str | Path | RarInfo, mode: str = "r", pwd: str | None = None) -> RarExtFile:
+    def getinfo_version(self, name: str | Path, version: int | str) -> RarInfo:
+        """Return the exact RarInfo record for a historical version."""
+        return self.getinfo(name, version)
+
+    def open(self, name: str | Path | RarInfo, mode: str = "r",
+             pwd: str | None = None,
+             version: int | str | None = None) -> RarExtFile:
         """Returns file-like object (:class:`RarExtFile`) from where the data can be read.
 
         The object implements :class:`io.RawIOBase` interface, so it can
@@ -271,7 +335,7 @@ class RarFile:
             raise NotImplementedError("RarFile.open() supports only mode=r")
 
         # entry lookup
-        inf = self.getinfo(name)
+        inf = self.getinfo(name, version)
         if inf.is_dir():
             raise io.UnsupportedOperation("Directory does not have any data: " + inf.filename)
 
@@ -286,7 +350,8 @@ class RarFile:
         assert self._file_parser is not None
         return self._file_parser.open(inf, pwd)
 
-    def read(self, name: str | Path | RarInfo, pwd: str | None = None) -> bytes:
+    def read(self, name: str | Path | RarInfo, pwd: str | None = None,
+             version: int | str | None = None) -> bytes:
         """Return uncompressed data for archive entry.
 
         For longer files using :meth:`~RarFile.open` may be better idea.
@@ -299,8 +364,13 @@ class RarFile:
                 password to use for extracting.
         """
 
-        with self.open(name, "r", pwd) as f:
+        with self.open(name, "r", pwd, version) as f:
             return f.read()
+
+    def read_version(self, name: str | Path, version: int | str,
+                     pwd: str | None = None) -> bytes:
+        """Read one explicitly selected historical version."""
+        return self.read(name, pwd, version)
 
     def close(self) -> None:
         """Release open resources."""
@@ -314,7 +384,8 @@ class RarFile:
             print(f.filename, file=file)
 
     def extract(self, member: str | Path | RarInfo, path: str | Path | None = None,
-                pwd: str | None = None) -> str | None:
+                pwd: str | None = None,
+                version: int | str | None = None) -> str | None:
         """Extract single file into current directory.
 
         Parameters:
@@ -326,7 +397,7 @@ class RarFile:
             pwd
                 optional password to use
         """
-        inf = self.getinfo(member)
+        inf = self.getinfo(member, version)
         return self._extract_one(inf, path, pwd, True)
 
     def extractall(self, path: str | Path | None = None,

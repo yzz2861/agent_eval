@@ -1,12 +1,15 @@
 """Custom error classes.
 """
 
+from collections.abc import Sequence
+
 __all__ = (
     "Error",
     "BadRarFile",
     "NotRarFile",
     "BadRarName",
     "NoRarEntry",
+    "RarVersionError",
     "PasswordRequired",
     "BadSymLinkError",
     "NeedFirstVolume",
@@ -49,6 +52,30 @@ class BadRarName(Error):
 
 class NoRarEntry(Error):
     """File not found in RAR"""
+
+
+class RarVersionError(NoRarEntry):
+    """Requested historical version cannot be identified unambiguously.
+
+    This is a :class:`NoRarEntry` subclass so callers that only care about a
+    missing member can keep catching the older exception type.
+
+    Attributes:
+
+        filename
+            Name used for the lookup.
+        version
+            Version number that was requested, if one was supplied.
+        available_versions
+            Version numbers that could be proved from file headers.
+    """
+
+    def __init__(self, msg: str, filename: str, version: int | None,
+                 available_versions: Sequence[int] = ()) -> None:
+        super().__init__(msg)
+        self.filename = filename
+        self.version = version
+        self.available_versions = tuple(available_versions)
 
 
 class PasswordRequired(Error):

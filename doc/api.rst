@@ -77,6 +77,7 @@ Exceptions
 .. autoclass:: NotRarFile
 .. autoclass:: BadRarName
 .. autoclass:: NoRarEntry
+.. autoclass:: RarVersionError
 .. autoclass:: PasswordRequired
 .. autoclass:: BadSymLinkError
 .. autoclass:: NeedFirstVolume

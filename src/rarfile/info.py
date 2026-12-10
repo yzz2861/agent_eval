@@ -147,6 +147,12 @@ class RarInfo(RarEntry):
         blake2sp_hash
             Blake2SP hash over decompressed data.  (RAR5-only)
 
+        version
+            Historical file version number, if it can be proved from the
+            record header.  The current file gets the next number after the
+            highest stored old version.  ``None`` means the record did not
+            carry enough information to establish its version.
+
         volume
             Volume nr, starting from 0.
 
@@ -203,6 +209,9 @@ class RarInfo(RarEntry):
     file_redir: tuple[int, int, str] | None = None
     file_version: tuple[int, int] | None = None
     file_owner: tuple[bytes | None, bytes | None, int | None, int | None] | None = None
+
+    # versioned-file metadata, filled in by the archive parser
+    version: int | None = None
 
     # internal hashing fields
     _md_class: type[HashContext] | None = None

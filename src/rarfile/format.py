@@ -53,7 +53,7 @@ from .crypto import (
 )
 from .errors import (
     BadRarFile, BadRarName, NeedFirstVolume,
-    NoRarEntry, NotRarFile, RarWrongPassword,
+    NoRarEntry, NotRarFile, RarVersionError, RarWrongPassword,
 )
 from .info import (
     FileEncryption, Rar3EndArcInfo, Rar3GenericInfo, Rar3Info, Rar3MainInfo,
@@ -150,6 +150,11 @@ class CommonParser:
         self._info_callback = info_cb
         self._info_list: list[RarInfo] = []
         self._info_map: dict[str, RarInfo] = {}
+        self._file_list: list[RarInfo] = []
+        self._history_list: list[RarInfo] = []
+        self._version_map: dict[str, list[RarInfo]] = {}
+        self._version_sources: list[tuple[str, int | None, RarInfo]] = []
+        self._unresolved_history: list[RarInfo] = []
         self._vol_list: list[PathLike | FileLike] = []
         self._sfx_offset = sfx_offset
         self._part_only = part_only
@@ -193,12 +198,149 @@ class CommonParser:
         """
         return self._info_list
 
-    def getinfo(self, member: str | Path | RarInfo) -> RarInfo:
-        """Return RarInfo for filename
+    def filelist(self, include_versions: bool = False) -> Sequence[RarInfo]:
+        """List file records, optionally including old versions.
+
+        Records are returned in archive order, so a version listing can be
+        produced without reading any file payload.
+        """
+        if include_versions:
+            return self._file_list
+        return self._info_list
+
+    @staticmethod
+    def _version_suffix(name: str) -> tuple[str, int | None]:
+        """Split RAR3-style ``name;version`` suffix, if present."""
+        pos = name.rfind(";")
+        if pos <= 0 or pos + 1 == len(name):
+            return name, None
+        suffix = name[pos + 1:]
+        if not suffix.isdigit():
+            return name, None
+        return name[:pos], int(suffix)
+
+    def versionlist(self, name: str | Path | None = None) -> Sequence[RarInfo]:
+        """Return all known versions of a file, oldest first.
+
+        With no *name*, all historical records are returned in archive order.
+        No payload bytes are read while resolving or listing versions.
+        """
+        if name is None:
+            return self._history_list
+        fname = os.fspath(name) if isinstance(name, Path) else str(name)
+        fname = fname.rstrip("/")
+        base, _ver = self._version_suffix(fname)
+        candidates = [fname]
+        if base != fname:
+            base_chain = self._version_map.get(base, ())
+            has_history = any(
+                item.file_version is not None or
+                (item.flags & RAR_FILE_VERSION) != 0
+                for item in base_chain
+            )
+            candidates = [base, fname] if has_history else [fname, base]
+        for key in candidates:
+            chain = self._version_map.get(key)
+            if chain:
+                return chain
+        raise RarVersionError(
+            "No version information for file: %s" % fname, fname, None
+        )
+
+    def _verify_info(self, member: RarInfo) -> RarInfo:
+        """Return a known record matching the caller's member identity.
+
+        RAR5 stores every old version under the same visible filename, so
+        resolving an ``RarInfo`` by name alone can silently select the
+        current file.  Identity is established from the header location and
+        header CRC, not from the display name.
+        """
+        for item in self._file_list:
+            if member is item:
+                return item
+
+        for item in self._file_list:
+            same_volume = (
+                member.volume_file is item.volume_file or
+                member.volume_file == item.volume_file
+            )
+            if (same_volume and
+                    member.header_offset == item.header_offset and
+                    member.header_crc == item.header_crc and
+                    member.header_size == item.header_size):
+                return item
+
+        raise RarVersionError(
+            "Cannot verify archive member identity: %r (header offset %r)"
+            % (member.filename, getattr(member, "header_offset", None)),
+            member.filename, getattr(member, "version", None),
+        )
+
+    def _find_named_version(self, fname: str, version: int) -> RarInfo:
+        """Find a proven version record by logical filename."""
+        base, _suffix_version = self._version_suffix(fname)
+        if base != fname:
+            # An explicit version request on ``name;N`` means the historical
+            # version of ``name``.  A current ordinary file literally called
+            # ``name;N`` remains reachable by omitting the version argument.
+            base_chain = self._version_map.get(base, ())
+            has_history = any(
+                item.file_version is not None or
+                (item.flags & RAR_FILE_VERSION) != 0
+                for item in base_chain
+            )
+            keys = [base, fname] if has_history else [fname, base]
+        else:
+            keys = [fname]
+
+        candidates: list[RarInfo] = []
+        for key in keys:
+            chain = self._version_map.get(key)
+            if not chain:
+                continue
+            for item in chain:
+                if item.version == version:
+                    candidates.append(item)
+            if candidates:
+                break
+
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            offsets = ", ".join(str(i.header_offset) for i in candidates)
+            raise RarVersionError(
+                "Cannot uniquely identify version %d of %r; candidates at header offsets: %s"
+                % (version, fname, offsets),
+                fname, version,
+                sorted(v.version for v in candidates if v.version is not None),
+            )
+
+        available: list[int] = []
+        for key in keys:
+            for item in self._version_map.get(key, ()):
+                if item.version is not None and item.version not in available:
+                    available.append(item.version)
+        raise RarVersionError(
+            "Cannot find proven version %d of %r; available versions: %s"
+            % (version, fname, ", ".join(map(str, sorted(available))) or "none"),
+            fname, version, sorted(available),
+        )
+
+    def getinfo(self, member: str | Path | RarInfo,
+                version: int | str | None = None) -> RarInfo:
+        """Return RarInfo for filename or archive member.
+
+        ``version`` selects a historical version.  The current file is
+        returned when it is omitted.  A trailing ``;N`` in *member* is also
+        understood as a version request, but only after checking for an exact
+        current filename so ordinary files containing semicolons keep working.
         """
         if isinstance(member, RarInfo):
-            fname = member.filename
-        elif isinstance(member, Path):
+            if version is not None:
+                raise TypeError("version cannot be combined with RarInfo member")
+            return self._verify_info(member)
+
+        if isinstance(member, Path):
             fname = str(member)
         elif isinstance(member, str):
             fname = member
@@ -208,13 +350,60 @@ class CommonParser:
         if fname.endswith("/"):
             fname = fname.rstrip("/")
 
-        try:
-            return self._info_map[fname]
-        except KeyError:
+        if version in ("current", "latest"):
+            version = None
+        elif isinstance(version, str):
+            try:
+                version = int(version)
+            except ValueError:
+                raise TypeError("version must be an integer") from None
+
+        if version is None:
+            # Exact current filename always wins.  This is what keeps an
+            # ordinary file named ``report;1`` separate from an old version
+            # of ``report``.
+            try:
+                return self._info_map[fname]
+            except KeyError:
+                pass
+
+            named = [item for item in self._history_list if item.filename == fname]
+            if len(named) == 1:
+                return named[0]
+            if len(named) > 1:
+                raise RarVersionError(
+                    "Cannot uniquely identify historical member %r; candidates at header offsets: %s"
+                    % (fname, ", ".join(str(i.header_offset) for i in named)),
+                    fname, None,
+                )
+
+            base, suffix_version = self._version_suffix(fname)
+            if suffix_version is not None:
+                matches = [
+                    item for item in self._version_map.get(base, ())
+                    if item.version == suffix_version
+                ]
+                if len(matches) == 1:
+                    return matches[0]
+                if len(matches) > 1:
+                    raise RarVersionError(
+                        "Cannot uniquely identify version %d of %r; candidates at header offsets: %s"
+                        % (suffix_version, base,
+                           ", ".join(str(i.header_offset) for i in matches)),
+                        fname, suffix_version,
+                    )
             raise NoRarEntry("No such file: %s" % fname) from None
 
-    def getinfo_orig(self, member: str | Path | RarInfo) -> RarInfo:
-        inf = self.getinfo(member)
+        if version <= 0:
+            raise RarVersionError(
+                "Version must be positive: %r" % (version,), fname, version
+            )
+
+        return self._find_named_version(fname, int(version))
+
+    def getinfo_orig(self, member: str | Path | RarInfo,
+                     version: int | str | None = None) -> RarInfo:
+        inf = self.getinfo(member, version)
         if inf.file_redir:
             redir_type, _redir_flags, redir_name = inf.file_redir
             # cannot leave to unrar as it expects copied file to exist
@@ -222,12 +411,45 @@ class CommonParser:
                 inf = self.getinfo(redir_name)
         return inf
 
+    def _record_history(self, item: RarInfo, key: str, version: int | None) -> None:
+        """Remember an old file version without exposing it as current."""
+        self._file_list.append(item)
+        self._history_list.append(item)
+        if version is None:
+            self._unresolved_history.append(item)
+            return
+        item.version = version
+        self._version_sources.append((key, version, item))
+
+    def _finalize_versions(self) -> None:
+        """Build logical version chains after all headers were inspected."""
+        by_key: dict[str, list[tuple[int | None, RarInfo]]] = {}
+        for key, version, item in self._version_sources:
+            by_key.setdefault(key, []).append((version, item))
+
+        version_map: dict[str, list[RarInfo]] = {}
+        for key, records in by_key.items():
+            known = [version for version, _item in records if version is not None]
+            current_version = (max(known) + 1) if known else 1
+            chain: list[RarInfo] = []
+            for version, item in records:
+                if version is None:
+                    item.version = current_version
+                chain.append(item)
+            chain.sort(key=lambda i: (i.version is None, i.version or 0))
+            # Keep duplicate version numbers; the resolver reports them as
+            # ambiguous instead of silently picking one.
+            version_map[key] = chain
+
+        self._version_map = version_map
+
     def parse(self) -> None:
         """Process file."""
         self._fd = None
         try:
             self._parse_real()
         finally:
+            self._finalize_versions()
             if self._fd:
                 self._fd.close()
                 self._fd = None
@@ -235,6 +457,13 @@ class CommonParser:
     def _parse_real(self) -> None:
         """Actually read file.
         """
+        self._info_list = []
+        self._info_map = {}
+        self._file_list = []
+        self._history_list = []
+        self._version_map = {}
+        self._version_sources = []
+        self._unresolved_history = []
         fd = XFile(self._rarfile)
         self._fd = fd
         fd.seek(self._sfx_offset, 0)
@@ -708,6 +937,11 @@ class RAR3Parser(CommonParser):
             "_md_expect": crc,
         }
 
+        if flags & RAR_FILE_VERSION:
+            base, ver = self._version_suffix(filename)
+            if ver is not None:
+                file_args["file_version"] = (0, ver)
+
         salt = None
         if flags & RAR_FILE_SALT:
             salt, pos = load_bytes(hdata, 8, pos)
@@ -800,12 +1034,16 @@ class RAR3Parser(CommonParser):
     def process_entry(self, fd: XFile, item: RarEntry) -> None:
         if item.type == RAR_BLOCK_FILE:
             assert isinstance(item, Rar3Info)
-            # use only first part
             if item.flags & RAR_FILE_VERSION:
-                pass    # skip old versions
+                base, ver = self._version_suffix(item.filename)
+                self._record_history(item, base, ver)
             elif (item.flags & RAR_FILE_SPLIT_BEFORE) == 0:
                 self._info_map[item.filename.rstrip("/")] = item
                 self._info_list.append(item)
+                self._file_list.append(item)
+                self._version_sources.append(
+                    (item.filename.rstrip("/"), None, item)
+                )
             elif len(self._info_list) > 0:
                 # final crc is in last block
                 old = self._info_list[-1]
@@ -1251,11 +1489,18 @@ class RAR5Parser(CommonParser):
             assert isinstance(item, Rar5BaseFile)
             assert item.block_flags is not None
             if item.file_version:
-                pass    # skip old versions
+                ver = item.file_version[1]
+                base, suffix = self._version_suffix(item.filename)
+                key = base if suffix is not None and suffix == ver else item.filename
+                self._record_history(item, key, ver)
             elif (item.block_flags & RAR5_BLOCK_FLAG_SPLIT_BEFORE) == 0:
                 # use only first part
                 self._info_map[item.filename.rstrip("/")] = item
                 self._info_list.append(item)
+                self._file_list.append(item)
+                self._version_sources.append(
+                    (item.filename.rstrip("/"), None, item)
+                )
             elif len(self._info_list) > 0:
                 # final crc is in last block
                 old = self._info_list[-1]

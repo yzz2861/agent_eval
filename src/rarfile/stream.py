@@ -315,7 +315,19 @@ class DirectReader(RarExtFile):
         self._fd = XFile(self._volfile, 0)
         self._fd.seek(self._inf.header_offset, 0)
         cur = self._parser._parse_header(self._fd)
-        assert isinstance(cur, RarInfo)
+        if not isinstance(cur, RarInfo):
+            raise BadRarFile(
+                "Cannot read selected archive member: " + self._inf.filename)
+        if (cur.header_crc != self._inf.header_crc or
+                cur.header_size != self._inf.header_size or
+                cur.data_offset != self._inf.data_offset or
+                cur.add_size != self._inf.add_size or
+                cur.orig_filename != self._inf.orig_filename):
+            raise BadRarFile(
+                "Archive member identity mismatch: " +
+                "%s (expected header at %d, got %d)" %
+                (self._inf.filename, self._inf.header_offset,
+                 cur.header_offset))
         self._cur = cur
         self._cur_avail = cur.add_size
 

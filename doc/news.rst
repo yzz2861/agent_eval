@@ -16,6 +16,12 @@ Breaking changes:
 
 Features:
 
+* Expose historical file versions through ``infolist(include_versions=True)``
+  and ``versionlist()``, and allow reading a specific version with
+  ``getinfo(name, version)`` / ``open(name, version=...)``.  Old versions are
+  matched by file-header identity, so ordinary names containing ``;N`` stay
+  distinct from a real historical version.
+
 * Move to multi-file module.
   [`#137 <https://github.com/markokr/rarfile/pull/137>`_]
 
@@ -575,4 +581,3 @@ Version 1.0 (2005-08-08)
 ------------------------
 
 * First release.
-
