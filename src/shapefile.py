@@ -13,7 +13,6 @@ __version__ = "3.1.14"
 import array
 import functools
 import io
-import itertools
 import logging
 import os
 import sys
@@ -33,7 +32,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import date, datetime
 from os import PathLike
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from struct import Struct, calcsize, error, pack, unpack
 from types import TracebackType
 from typing import (
@@ -3962,6 +3961,147 @@ class _NoShpSentinel:
     """
 
 
+_ZIP_SHAPEFILE_EXTS: Final = (".shp", ".shx", ".dbf", ".cpg")
+_ZIP_REQUIRED_EXTS: Final = (".shp", ".shx", ".dbf")
+
+
+@dataclass(frozen=True)
+class _ZipLayer:
+    """A shapefile layer identified by its path inside a zip archive.
+
+    The identity is the member's archive-relative path without its
+    shapefile extension.  Keeping this identity avoids pairing (for
+    example) one directory's .shp with a same-named .dbf from another
+    directory.
+    """
+
+    identity: str
+    members: dict[str, zipfile.ZipInfo]
+
+    @property
+    def missing_required_exts(self) -> list[str]:
+        return [ext for ext in _ZIP_REQUIRED_EXTS if ext not in self.members]
+
+
+def _normalise_zip_member_name(member_name: str) -> str:
+    # Some older Windows tools wrote backslashes into zip member names.
+    return member_name.replace("\\", "/")
+
+
+def _zip_member_identity(member_name: str) -> str | None:
+    normalised_name = _normalise_zip_member_name(member_name)
+    path = PurePosixPath(normalised_name)
+    if path.suffix.lower() not in _ZIP_SHAPEFILE_EXTS:
+        return None
+    return path.with_suffix("").as_posix()
+
+
+def _discover_zip_layers(archive: zipfile.ZipFile) -> dict[str, _ZipLayer]:
+    """Map each shapefile identity in an archive to its constituent files.
+
+    Only archive metadata is consulted here.  In particular, no member
+    bodies are read while discovering layers.
+    """
+    layers: dict[str, _ZipLayer] = {}
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        identity = _zip_member_identity(info.filename)
+        if identity is None:
+            continue
+        ext = PurePosixPath(_normalise_zip_member_name(info.filename)).suffix.lower()
+        layer = layers.get(identity)
+        if layer is None:
+            layer = _ZipLayer(identity=identity, members={})
+            layers[identity] = layer
+        # Use the last occurrence, matching ZipFile.getinfo()/open(name)
+        # behaviour for duplicate member names.
+        layer.members[ext] = info
+    return layers
+
+
+def _zip_layer_description(layer: _ZipLayer) -> str:
+    missing = layer.missing_required_exts
+    if missing:
+        return f"{layer.identity} (missing {', '.join(missing)})"
+    return f"{layer.identity} (complete)"
+
+
+def _zip_layers_error_message(layers: dict[str, _ZipLayer]) -> str:
+    return (
+        "Zipfile contains more than one shapefile layer: "
+        + "; ".join(_zip_layer_description(layer) for layer in layers.values())
+        + ". Please ensure the zip file is on the file system "
+        "(download it if necessary) "
+        "and specify the full archive-relative path to the shapefile layer "
+        "that you would like to open, "
+        "e.g. 'my_zip_file.zip/east/survey.shp'. "
+    )
+
+
+def _resolve_zip_layer(
+    layers: dict[str, _ZipLayer],
+    requested_path: Path,
+) -> _ZipLayer:
+    """Resolve a user-supplied archive member path to one layer identity."""
+    selector = _normalise_zip_member_name(requested_path.as_posix()).strip("/")
+
+    if selector in layers:
+        return layers[selector]
+
+    selector_path = PurePosixPath(selector)
+    selector_ext = selector_path.suffix.lower()
+    identity = (
+        selector_path.with_suffix("").as_posix()
+        if selector_ext in _ZIP_SHAPEFILE_EXTS
+        else selector
+    )
+    if identity in layers:
+        return layers[identity]
+
+    # Be tolerant of case differences in archives produced on
+    # case-insensitive file systems, while retaining the archive's own
+    # identity for all constituent file lookups.
+    folded_identity = identity.casefold()
+    folded_matches = [
+        layer for key, layer in layers.items() if key.casefold() == folded_identity
+    ]
+    if len(folded_matches) == 1:
+        return folded_matches[0]
+
+    # Also allow selecting a directory that contains exactly one layer.
+    directory_prefix = identity.rstrip("/") + "/"
+    directory_matches = [
+        layer
+        for key, layer in layers.items()
+        if key == identity or key.startswith(directory_prefix)
+    ]
+    if len(directory_matches) == 1:
+        return directory_matches[0]
+
+    # Finally, a bare layer name is accepted only when unambiguous.
+    layer_name = PurePosixPath(identity).name
+    name_matches = [
+        layer for key, layer in layers.items() if PurePosixPath(key).name == layer_name
+    ]
+    if len(name_matches) == 1:
+        return name_matches[0]
+
+    if name_matches or directory_matches or folded_matches:
+        candidates = name_matches or directory_matches or folded_matches
+        raise ShapefileException(
+            f"Zipfile selection {selector!r} is ambiguous; it could refer to: "
+            + "; ".join(layer.identity for layer in candidates)
+            + ". Please specify the full archive-relative path to the shapefile layer. "
+        )
+
+    available = "; ".join(_zip_layer_description(layer) for layer in layers.values())
+    raise ShapefileException(
+        f"Zipfile does not contain a shapefile layer at {selector!r}. "
+        f"Available layers: {available}"
+    )
+
+
 class Reader(_HasExitStack):
     """Reads the three files of a shapefile as a unit or
     separately.  If one of the three files (.shp, .shx,
@@ -4369,19 +4509,18 @@ class Reader(_HasExitStack):
     def _load_file_from_zip_to_tmp_file(
         self,
         archive: zipfile.ZipFile,
-        file: Path,
-        ext: Literal[".shp", ".shx", ".dbf", ".cpg"],
+        member: zipfile.ZipInfo | None,
     ) -> tempfile._TemporaryFileWrapper[bytes] | None:
-        for cased_ext in {ext.lower(), ext.upper(), ext}:
-            try:
-                member = archive.open(file.with_suffix(cased_ext).as_posix())
-            except (OSError, KeyError):
-                continue
-            # Use read+write tempfile as source for member data.
-            fileobj = _save_to_named_tmp_file(member)
-            self.exit_stack.enter_context(fileobj)
-            return fileobj
-        return None
+        if member is None:
+            return None
+        with archive.open(member) as member_file:
+            # Use read+write tempfile as source for member data.  Opening
+            # by ZipInfo (rather than by name) keeps this tied to the
+            # exact layer selected, even if another layer has the same
+            # member name.
+            fileobj = _save_to_named_tmp_file(member_file)
+        self.exit_stack.enter_context(fileobj)
+        return fileobj
 
     def _load_from_local_zip_file(
         self,
@@ -4418,37 +4557,49 @@ class Reader(_HasExitStack):
     ) -> None:
         # Open the zipfile archive
         with zipfile.ZipFile(zipfileobj, "r") as archive:
+            layers = _discover_zip_layers(archive)
             if shapefile is None:
                 # Only the zipfile path is given
-                # Inspect zipfile contents to find the full shapefile path
-                constituent_files = (
-                    Path(name)
-                    for name in archive.namelist()
-                    if name.lower().endswith((".shp", ".dbf", ".shx", ".cpg"))
+                # Inspect zipfile metadata to find the full shapefile path.
+                # The zipfile must contain exactly one shapefile layer.
+                if not layers:
+                    raise ShapefileException("Zipfile does not contain any shapefiles")
+                if len(layers) >= 2:
+                    raise ShapefileException(_zip_layers_error_message(layers))
+                layer = next(iter(layers.values()))
+            else:
+                layer = _resolve_zip_layer(layers, shapefile)
+
+            self.shapeName = layer.identity
+
+            if not layer.members:
+                raise ShapefileException(
+                    f"Zipfile layer {layer.identity!r} does not contain any "
+                    "shapefile constituent files. "
+                    f"Missing: {', '.join(_ZIP_REQUIRED_EXTS)}"
                 )
 
-                def without_ext(path: Path) -> Path:
-                    return path.with_suffix("")
+            # Try to extract file-like objects from zipfile.  Each member
+            # comes from this layer's own identity, so geometry, index and
+            # attributes cannot be paired with a same-named layer elsewhere.
+            self._shp = self._load_file_from_zip_to_tmp_file(
+                archive, layer.members.get(".shp")
+            )
+            self._shx = self._load_file_from_zip_to_tmp_file(
+                archive, layer.members.get(".shx")
+            )
+            self._cpg = self._load_file_from_zip_to_tmp_file(
+                archive, layer.members.get(".cpg")
+            )
+            self._dbf = self._load_file_from_zip_to_tmp_file(
+                archive, layer.members.get(".dbf")
+            )
 
-                shapefiles = list(itertools.groupby(constituent_files, without_ext))
-                # The zipfile must contain exactly one shapefile
-                if not shapefiles:
-                    raise ShapefileException("Zipfile does not contain any shapefiles")
-                if len(shapefiles) >= 2:
-                    raise ShapefileException(
-                        f"Zipfile contains more than one shapefile: {shapefiles}. "
-                        "Please ensure the zip file is on the file system "
-                        "(download it if necessary) "
-                        "and specify the full path to the shapefile in it "
-                        "that you would like to open, "
-                        "e.g. 'my_zip_file.zip/this_particular_shape_file.shp'. "
-                    )
-                shapefile, _files = shapefiles[0]
-            # Try to extract file-like objects from zipfile
-            self._shp = self._load_file_from_zip_to_tmp_file(archive, shapefile, ".shp")
-            self._shx = self._load_file_from_zip_to_tmp_file(archive, shapefile, ".shx")
-            self._cpg = self._load_file_from_zip_to_tmp_file(archive, shapefile, ".cpg")
-            self._dbf = self._load_file_from_zip_to_tmp_file(archive, shapefile, ".dbf")
+            if self._shp is None and self._dbf is None:
+                raise ShapefileException(
+                    f"Zipfile layer {layer.identity!r} is missing .shp and .dbf files. "
+                    f"Missing: {', '.join(layer.missing_required_exts)}"
+                )
 
     def load(self, file: str | os.PathLike[Any]) -> None:
         """Opens a shapefile from a filename or file-like

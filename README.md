@@ -159,6 +159,19 @@ If the zip file contains multiple shapefiles, just specify which shapefile to re
 
 	>>> sf = shapefile.Reader("tests/shapefiles/blockgroups_multishapefile.zip/blockgroups2.shp")
 
+Layers are identified by their full path inside the archive, so shapefiles with
+the same layer name in different folders are kept separate. For example, if an
+archive contains both `east/survey.shp` and `west/survey.shp`, specify the
+archive-relative path of the one you want (with or without the extension):
+
+
+	>>> sf = shapefile.Reader("surveys.zip/east/survey.shp")
+
+The `.shp`, `.shx`, `.dbf` and optional `.cpg` files are always read from the
+same layer identity. If an archive contains several layers, any incomplete
+layers are named together with their missing constituent files in the error,
+while complete layers remain selectable.
+
 #### Reading Shapefiles from URLs
 
 Finally, you can use all of the above methods to read shapefiles directly from the internet, by giving a url instead of a local path, e.g.:

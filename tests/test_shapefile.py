@@ -9,6 +9,7 @@ import json
 import os.path
 import shutil
 import struct
+import zipfile
 from pathlib import Path
 
 # third party deps
@@ -621,6 +622,79 @@ def test_reader_zip():
     with pytest.raises(shapefile.ShapefileException):
         with shapefile.Reader(f"{shapefiles_dir.as_posix()}/empty_zipfile.zip") as sf:
             pass
+
+
+def test_reader_zip_same_named_layers(tmp_path, monkeypatch):
+    """Same-named layers in different archive folders are distinct."""
+
+    for region, num_records in (("east", 350), ("west", 3)):
+        region_dir = tmp_path / region
+        region_dir.mkdir()
+        with shapefile.Writer(
+            region_dir / "survey", shapeType=shapefile.POINT
+        ) as writer:
+            writer.field("NAME", "C", 20)
+            for i in range(num_records):
+                writer.point(i, 0)
+                writer.record(f"{region}{i}")
+
+    archive_path = tmp_path / "archive.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        # Interleave the members so grouping by adjacent names is not enough.
+        for ext in ("shp", "dbf", "shx"):
+            for region in ("east", "west"):
+                member = tmp_path / region / f"survey.{ext}"
+                if region == "west" and ext == "dbf":
+                    continue  # Incomplete second layer.
+                archive.write(member, f"{region}/survey.{ext}")
+
+    with pytest.raises(shapefile.ShapefileException) as excinfo:
+        shapefile.Reader(archive_path)
+    message = str(excinfo.value)
+    assert "east/survey (complete)" in message
+    assert "west/survey (missing .dbf)" in message
+
+    read_bytes: dict[str, int] = {}
+    real_open = zipfile.ZipFile.open
+
+    class CountingMember:
+        def __init__(self, member_file, name):
+            self.member_file = member_file
+            self.name = name
+
+        def read(self, *args, **kwargs):
+            data = self.member_file.read(*args, **kwargs)
+            read_bytes[self.name] = read_bytes.get(self.name, 0) + len(data)
+            return data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.member_file.close()
+
+    def counting_open(self, name, *args, **kwargs):
+        info = name if isinstance(name, zipfile.ZipInfo) else self.getinfo(name)
+        return CountingMember(real_open(self, name, *args, **kwargs), info.filename)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", counting_open)
+
+    reader = shapefile.Reader(f"{archive_path}/east/survey.shp")
+    assert len(reader) == 350
+    assert reader.shapeName == "east/survey"
+    assert reader.record(0)["NAME"] == "east0"
+    assert not [name for name in read_bytes if name.startswith("west/")]
+    reader.close()
+
+    # After closing, a same-named layer can be selected again from the
+    # same archive (the index still works, but the .dbf is accurately
+    # reported as absent when records are requested).
+    reader = shapefile.Reader(f"{archive_path}/west/survey.shp")
+    assert len(reader) == 3
+    assert reader.shapeName == "west/survey"
+    with pytest.raises(shapefile.ShapefileException, match=r"\.dbf"):
+        reader.record(0)
+    reader.close()
 
 
 def test_reader_close_path():
