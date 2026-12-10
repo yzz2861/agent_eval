@@ -341,6 +341,108 @@ def test_dirty_new1(reverse):
 
 		assert value_data[-1] == '\x00'
 
+@pytest.mark.parametrize('fail_at', [1, 2])
+def test_dirty_new1_recovery_interrupted(fail_at):
+	# A batch process reports the recovery progress from the log entry callback, but the report
+	# disk becomes full at the 'fail_at'-th callback invocation. Once the report can be written
+	# again, the recovery is resumed on the same objects (no reopen, no rewrite of the original file).
+
+	writes = []
+	write_binary_orig = RegistryFile.RegistryFile.write_binary
+
+	def write_binary_counting(self, pos, data):
+		writes.append((pos, len(data)))
+		return write_binary_orig(self, pos, data)
+
+	notifications = []
+	invocations = []
+
+	def report_writer():
+		invocations.append(1)
+		if len(invocations) == fail_at:
+			# The report disk is full, this notification is not delivered (but only once).
+			raise IOError('No space left on device (the report disk is full)')
+		notifications.append(1)
+
+	tmp_file = path.join(HIVES_DIR, 'temphive_delete_me')
+	tmp_file_ref = path.join(HIVES_DIR, 'temphive_delete_me_too')
+
+	with open(hive_dirty_new1, 'rb') as primary, open(hive_dirty_new1_log1, 'rb') as log1, open(hive_dirty_new1_log2, 'rb') as log2:
+		primary_md5_before = md5(primary.read()).hexdigest()
+		primary.seek(0)
+
+		hive = Registry.RegistryHive(primary)
+		hive.log_entry_callback = report_writer
+
+		RegistryFile.RegistryFile.write_binary = write_binary_counting
+		try:
+			with pytest.raises(IOError):
+				hive.recover_new(log1, log2)
+
+			# The checkpoint contract: confirmed checkpoints, pending notifications,
+			# and remaining records are distinguishable after the interruption.
+			checkpoint = hive.recovery_checkpoint()
+			assert checkpoint is not None
+			assert checkpoint.confirmed_checkpoints == 1
+			assert checkpoint.pending_notifications == 1
+			if fail_at == 1:
+				# The first transaction log file was interrupted, no log file has been applied completely.
+				assert hive.registry_file.log_apply_count == 0
+				assert checkpoint.remaining_records == 0
+			else:
+				# The first transaction log file has been applied, the second one was interrupted.
+				assert hive.registry_file.log_apply_count == 1
+				assert checkpoint.remaining_records == 2
+
+			writes_before_resume = len(writes)
+
+			# The report disk is writable again, resume the recovery on the same objects.
+			t = hive.recover_new(log1, log2)
+		finally:
+			RegistryFile.RegistryFile.write_binary = write_binary_orig
+
+		assert t == [log1, log2]
+		assert hive.recovery_checkpoint() is None
+		assert hive.registry_file.log_apply_count == 2
+
+		# Notifications of confirmed checkpoints were not delivered twice.
+		assert len(invocations) == 5
+		assert len(notifications) == 4
+
+		# Dirty pages were not written again during the resume.
+		assert len(writes) == 4
+		assert writes_before_resume == fail_at
+
+		# The original file was not rewritten.
+		primary.seek(0)
+		assert md5(primary.read()).hexdigest() == primary_md5_before
+
+		# Save and reopen.
+		hive.save_recovered_hive(tmp_file)
+
+		with open(tmp_file, 'rb') as f:
+			recovered_data_resumed = f.read()
+
+	# A reference recovery without interruptions.
+	with open(hive_dirty_new1, 'rb') as primary, open(hive_dirty_new1_log1, 'rb') as log1, open(hive_dirty_new1_log2, 'rb') as log2:
+		hive = Registry.RegistryHive(primary)
+		hive.recover_new(log1, log2)
+		hive.save_recovered_hive(tmp_file_ref)
+
+		with open(tmp_file_ref, 'rb') as f:
+			recovered_data_normal = f.read()
+
+	# The final content is the same as with an uninterrupted replay.
+	assert recovered_data_resumed == recovered_data_normal
+
+	with open(tmp_file, 'rb') as recovered:
+		hive_reopened = Registry.RegistryHive(recovered)
+		assert not hive_reopened.registry_file.baseblock.is_file_dirty
+		hive_reopened.walk_everywhere()
+
+	remove(tmp_file)
+	remove(tmp_file_ref)
+
 def test_dirty_new2():
 	with open(hive_dirty_new2, 'rb') as primary, open(hive_dirty_new2_log1, 'rb') as log1, open(hive_dirty_new2_log2, 'rb') as log2:
 		hive = Registry.RegistryHive(primary)

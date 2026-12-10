@@ -42,6 +42,7 @@ CELL_SIZE_MAX_NAIVE = 10 * 1024 * 1024
 
 DirtyPageMeta = namedtuple('DirtyPageMeta', [ 'relative_offset_primary', 'relative_offset_log' ])
 DirtyPageReference = namedtuple('DirtyPageReference', [ 'relative_offset_primary', 'size' ])
+RecoveryCheckpoint = namedtuple('RecoveryCheckpoint', [ 'confirmed_checkpoints', 'pending_notifications', 'remaining_records' ])
 
 def Marvin32(Buffer, Seed = MARVIN32_SEED):
 	"""Calculate and return the Marvin32 hash (64 bits) of Buffer."""
@@ -1105,6 +1106,10 @@ class PrimaryFile(object):
 		self.new_log_file = None
 		self.log_apply_count = 0
 		self.last_sequence_number = None
+		self.log_entries_applied = 0
+		self.log_entries_notified = 0
+		self.interrupted_log_file_object = None
+		self.interrupted_log_entries_total = 0
 
 		self.baseblock = BaseBlock(self.file_object)
 		if not self.baseblock.is_primary_file:
@@ -1281,6 +1286,9 @@ class PrimaryFile(object):
 	def apply_old_log_file(self, log_file_object):
 		"""Apply a transaction log file (old format) to a primary file."""
 
+		if self.interrupted_log_file_object is not None:
+			raise RecoveryException('An interrupted recovery must be resumed (using the same log file) or rolled back first')
+
 		if self.log_apply_count > 0:
 			raise RecoveryException('A log file has been already applied')
 
@@ -1310,35 +1318,83 @@ class PrimaryFile(object):
 		self.log_apply_count += 1
 		self.build_cell_maps()
 
+	def recovery_checkpoint(self):
+		"""Get the resumable recovery checkpoint as a RecoveryCheckpoint named tuple:
+		- confirmed_checkpoints: the number of log entries applied (their dirty pages were written) in the interrupted log file;
+		- pending_notifications: the number of confirmed checkpoints whose notifications were not delivered;
+		- remaining_records: the number of log entries not replayed yet in the interrupted log file.
+		If there is no interrupted recovery to resume, return None.
+		"""
+
+		if self.interrupted_log_file_object is None:
+			return
+
+		return RecoveryCheckpoint(
+			confirmed_checkpoints = self.log_entries_applied,
+			pending_notifications = self.log_entries_applied - self.log_entries_notified,
+			remaining_records = self.interrupted_log_entries_total - self.log_entries_applied)
+
 	def apply_new_log_file(self, log_file_object, callback = None):
 		"""Apply a single transaction log file (new format) to a primary file.
 		After a log entry has been applied, call an optional callback function.
+
+		If a callback raises an exception, the recovery is interrupted, but it can be resumed later
+		by calling this method again with the same transaction log file (and a working callback).
+		Log entries that were already applied (confirmed checkpoints) are not applied again and
+		notifications that were already delivered are not delivered again. The recovery_checkpoint()
+		method describes the resumable state.
 		"""
 
-		if self.log_apply_count >= 2:
-			raise RecoveryException('No more than two log files can be applied')
+		if self.interrupted_log_file_object is not None and log_file_object is not self.interrupted_log_file_object:
+			raise RecoveryException('An interrupted recovery must be resumed (using the same log file) or rolled back first')
 
-		if not self.baseblock.is_file_dirty:
-			raise RecoveryException('There is no need to apply the log file')
+		if self.interrupted_log_file_object is None:
+			# This is a new recovery attempt (not a resumed one).
+			if self.log_apply_count >= 2:
+				raise RecoveryException('No more than two log files can be applied')
 
-		self.new_log_file = NewLogFile(log_file_object)
+			if not self.baseblock.is_file_dirty:
+				raise RecoveryException('There is no need to apply the log file')
 
-		if self.last_sequence_number is not None and self.last_sequence_number >= self.new_log_file.baseblock.get_primary_sequence_number():
-			raise RecoveryException('This log file cannot be applied')
+			self.new_log_file = NewLogFile(log_file_object)
 
-		if self.baseblock.is_baseblock_valid and self.new_log_file.baseblock.get_primary_sequence_number() < self.baseblock.get_secondary_sequence_number():
-			raise NotEligibleException('This log file cannot be applied')
+			if self.last_sequence_number is not None and self.last_sequence_number >= self.new_log_file.baseblock.get_primary_sequence_number():
+				raise RecoveryException('This log file cannot be applied')
 
-		self.baseblock.effective_root_cell_offset = self.new_log_file.baseblock.effective_root_cell_offset
-		self.baseblock.effective_version = self.new_log_file.baseblock.effective_version
-		self.baseblock.use_old_cell_format = self.baseblock.effective_version in MINOR_VERSION_NUMBERS_FOR_OLD_CELL_FORMAT
-		self.baseblock.effective_last_reorganized_timestamp = self.new_log_file.baseblock.effective_last_reorganized_timestamp
-		self.baseblock.effective_last_written_timestamp = self.new_log_file.baseblock.effective_last_written_timestamp
-		self.baseblock.effective_flags = self.new_log_file.baseblock.effective_flags
+			if self.baseblock.is_baseblock_valid and self.new_log_file.baseblock.get_primary_sequence_number() < self.baseblock.get_secondary_sequence_number():
+				raise NotEligibleException('This log file cannot be applied')
 
-		self.create_writable_file_object()
+			self.baseblock.effective_root_cell_offset = self.new_log_file.baseblock.effective_root_cell_offset
+			self.baseblock.effective_version = self.new_log_file.baseblock.effective_version
+			self.baseblock.use_old_cell_format = self.baseblock.effective_version in MINOR_VERSION_NUMBERS_FOR_OLD_CELL_FORMAT
+			self.baseblock.effective_last_reorganized_timestamp = self.new_log_file.baseblock.effective_last_reorganized_timestamp
+			self.baseblock.effective_last_written_timestamp = self.new_log_file.baseblock.effective_last_written_timestamp
+			self.baseblock.effective_flags = self.new_log_file.baseblock.effective_flags
 
-		for log_entry in self.new_log_file.log_entries():
+			self.create_writable_file_object()
+
+			self.log_entries_applied = 0
+			self.log_entries_notified = 0
+		else:
+			# Resume the interrupted recovery using the same transaction log file.
+			self.new_log_file = NewLogFile(log_file_object)
+
+		log_entries = list(self.new_log_file.log_entries())
+		self.interrupted_log_entries_total = len(log_entries)
+
+		if self.log_entries_notified < self.log_entries_applied:
+			# Deliver the pending notification for the last confirmed checkpoint (its dirty pages are not written again).
+			if callback is not None:
+				try:
+					self.build_cell_maps()
+					callback()
+				except Exception:
+					self.interrupted_log_file_object = log_file_object
+					raise
+
+			self.log_entries_notified = self.log_entries_applied
+
+		for log_entry in log_entries[self.log_entries_applied : ]:
 			self.last_sequence_number = log_entry.get_sequence_number()
 			self.baseblock.effective_flags = LogEntryFlagsToBaseBlockFlags(log_entry.get_flags(), self.baseblock.effective_flags)
 			self.baseblock.effective_hbins_data_size = log_entry.get_hbins_data_size()
@@ -1346,11 +1402,22 @@ class PrimaryFile(object):
 			for dirty_page in log_entry.dirty_pages(): # Apply dirty pages.
 				self.file.write_binary(dirty_page.primary_file_offset, dirty_page.get_bytes())
 
+			self.log_entries_applied += 1 # Confirm the checkpoint.
+
 			if callback is not None:
-				self.build_cell_maps()
-				callback()
+				try:
+					self.build_cell_maps()
+					callback()
+				except Exception:
+					# The checkpoint is confirmed, but its notification was not delivered.
+					# Record the resumable state and let the caller retry later.
+					self.interrupted_log_file_object = log_file_object
+					raise
+
+				self.log_entries_notified += 1
 
 		self.log_apply_count += 1
+		self.interrupted_log_file_object = None
 
 		if callback is None:
 			self.build_cell_maps()
@@ -1389,6 +1456,28 @@ class PrimaryFile(object):
 			first = log_file_object_2
 			second = log_file_object_1
 			second_baseblock = new_log_file_1.baseblock
+
+		if self.interrupted_log_file_object is not None:
+			# A previous recovery attempt was interrupted, resume it (skip the log file applied already, if any).
+			if first is self.interrupted_log_file_object:
+				self.apply_new_log_file(first, callback)
+
+				if self.last_sequence_number is not None and second_baseblock.get_primary_sequence_number() == c_uint32(self.last_sequence_number + 1).value:
+					self.apply_new_log_file(second, callback)
+					return [first, second]
+
+				return [first]
+
+			if second is self.interrupted_log_file_object:
+				logs_applied_before = self.log_apply_count
+				self.apply_new_log_file(second, callback)
+
+				if logs_applied_before > 0: # The first log file has been applied before the interruption.
+					return [first, second]
+
+				return [second]
+
+			raise RecoveryException('An interrupted recovery cannot be resumed using these log files')
 
 		if self.baseblock.is_baseblock_valid:
 			try:

@@ -271,6 +271,13 @@ class RegistryHive(object):
 
 		self.registry_file.apply_old_log_file(file_object_log)
 
+	def recovery_checkpoint(self):
+		"""Get the resumable recovery checkpoint (a RegistryFile.RecoveryCheckpoint named tuple) for an interrupted recovery.
+		If there is no interrupted recovery to resume, return None.
+		"""
+
+		return self.registry_file.recovery_checkpoint()
+
 	def recover_auto(self, file_object_log, file_object_log1, file_object_log2):
 		"""Recover a primary file using one, two or three candidate transaction log files (the 'auto' mode).
 		The format of transaction log files (new or old) and the logging scheme (single-logging or dual-logging) are guessed.
