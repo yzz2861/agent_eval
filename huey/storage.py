@@ -62,7 +62,8 @@ class BaseStorage(object):
         :param bytes data: Task data.
         :param float priority: Priority, higher priorities processed first.
                                Defaults to 0.
-        :return: No return value.
+        :return: The sequence number assigned by the storage, when supported.
+                 SqliteStorage and CySqliteStorage return the task id.
 
         Some storage may not implement support for priority. In that case, the
         storage may raise a NotImplementedError for non-None priority values.
@@ -870,8 +871,11 @@ class SqliteStorage(BaseSqlStorage):
                      'queue text not null, key text not null, '
                      'value integer not null default 0, '
                      'primary key(queue, key))')
+    table_task_sequence = ('create table if not exists task_sequence ('
+                           'queue text not null primary key, '
+                           'value integer not null default 0)')
     ddl = [table_kv, table_sched, index_sched, table_task, index_task,
-           table_counter, drop_index_task]
+           table_counter, table_task_sequence, drop_index_task]
 
     def __init__(self, name='huey', filename='huey.db', cache_mb=8,
                  fsync=None, journal_mode='wal', timeout=5, strict_fifo=False,
@@ -882,13 +886,14 @@ class SqliteStorage(BaseSqlStorage):
         self._journal_mode = journal_mode
         self._timeout = timeout  # Busy timeout in seconds, default is 5.
         self._conn_kwargs = kwargs
+        self.last_sequence = None
 
         # By default Sqlite may reuse rowids when rows are removed. This means
         # that SqliteHuey may not strictly be a FIFO. If strict FIFO ordering
         # is needed, then we will utilize Sqlite's AUTOINCREMENT functionality,
-        # which prevents deleted rowids from being reused.
-        # NOTE: changing an existing database is not supported, so you will
-        # need to delete and re-create it to change this value.
+        # which prevents deleted rowids from being reused. Existing databases
+        # are upgraded in-place when the schema is initialized.
+        self._strict_fifo = strict_fifo
         if strict_fifo:
             ddl = list(self.ddl)
             ddl[3] = self.table_task.replace(
@@ -929,11 +934,90 @@ class SqliteStorage(BaseSqlStorage):
                     raise
                 time.sleep(0.01)
 
+    def initialize_schema(self):
+        with self.db(commit=True, close=True) as curs:
+            for sql in self.ddl:
+                curs.execute(sql)
+            if self._strict_fifo:
+                self._upgrade_task_table(curs)
+
+    def _upgrade_task_table(self, curs):
+        # ``create table if not exists`` leaves an existing, non-autoincrement
+        # task table untouched, which means Sqlite can recycle ids after the
+        # queue is drained. Rebuild the table in-place so pending tasks keep
+        # their ids (and therefore their priority/order), while new ids are
+        # allocated monotonically and survive flushes and re-opens.
+        curs.execute(
+            'select sql from sqlite_master where type = ? and name = ?',
+            ('table', 'task'))
+        result = curs.fetchone()
+        if result is None:
+            return
+
+        # Preserve the highest id ever assigned by this version, even if all
+        # pending tasks were flushed before strict mode was enabled.
+        curs.execute('select max(value) from task_sequence')
+        row = curs.fetchone()
+        high_water = row[0] or 0
+        curs.execute('select max(id) from task')
+        row = curs.fetchone()
+        high_water = max(high_water, row[0] or 0)
+
+        if 'autoincrement' not in (result[0] or '').lower():
+            curs.execute('drop table if exists task_upgrade')
+            curs.execute(self.table_task.replace(
+                'primary key', 'primary key autoincrement').replace(
+                'if not exists task ', 'task_upgrade '))
+            curs.execute(
+                'insert into task_upgrade (id, queue, data, priority) '
+                'select id, queue, data, priority from task order by id')
+            curs.execute('drop table task')
+            curs.execute('alter table task_upgrade rename to task')
+            curs.execute(self.index_task)
+
+        # If the old table was empty (or was re-created), sqlite_sequence may
+        # have no row for the table. Seed it from our durable high-water mark
+        # so previously used ids cannot be handed out again.
+        curs.execute('select seq from sqlite_sequence where name = ?',
+                     ('task',))
+        row = curs.fetchone()
+        if row is None:
+            curs.execute(
+                'insert into sqlite_sequence (name, seq) values (?, ?)',
+                ('task', high_water))
+        elif high_water > row[0]:
+            curs.execute('update sqlite_sequence set seq = ? where name = ?',
+                         (high_water, 'task'))
+
     def enqueue(self, data, priority=None):
-        self.sql('insert into task (queue, data, priority) values (?, ?, ?)',
-                 (self.name, self.to_blob(data), priority or 0), commit=True)
+        with self.db(commit=True) as curs:
+            curs.execute('insert into task (queue, data, priority) '
+                         'values (?, ?, ?)',
+                         (self.name, self.to_blob(data), priority or 0))
+            curs.execute('select last_insert_rowid()')
+            task_id = curs.fetchone()[0]
+            # Keep an explicit high-water mark for non-autoincrement tables
+            # (or legacy databases that have not been upgraded yet). Strict
+            # tables use sqlite_sequence, but recording it here as well means
+            # an upgrade never repeats an id that was assigned previously.
+            curs.execute('insert into task_sequence (queue, value) '
+                         'values (?, ?) on conflict (queue) do update set '
+                         'value = max(value, excluded.value)',
+                         (self.name, task_id))
+            return task_id
 
     def dequeue(self):
+        return self._dequeue(with_sequence=False)
+
+    def dequeue_with_sequence(self):
+        """Atomically remove the next task and return (data, sequence)."""
+        return self._dequeue(with_sequence=True)
+
+    # Common aliases for callers that refer to the sqlite row id.
+    dequeue_with_id = dequeue_with_sequence
+    dequeue_with_seq = dequeue_with_sequence
+
+    def _dequeue(self, with_sequence):
         # Quick check without the full exclusive lock.
         if not self.sql('select 1 from task where queue = ? limit 1',
                         (self.name,), results=True):
@@ -947,6 +1031,9 @@ class SqliteStorage(BaseSqlStorage):
                 tid, data = result
                 curs.execute('delete from task where id = ?', (tid,))
                 if curs.rowcount == 1:
+                    self.last_sequence = tid
+                    if with_sequence:
+                        return data, tid
                     return data
 
     def queue_size(self):
@@ -954,13 +1041,37 @@ class SqliteStorage(BaseSqlStorage):
                         (self.name,), results=True)[0][0]
 
     def enqueued_items(self, limit=None):
-        sql = 'select data from task where queue=? order by priority desc, id'
+        return self._enqueued_items(limit, with_sequence=False)
+
+    def enqueued_items_with_sequence(self, limit=None):
+        """Non-destructively read tasks and return [(data, sequence)]."""
+        return self._enqueued_items(limit, with_sequence=True)
+
+    # Common aliases for callers that refer to the sqlite row id.
+    enqueued_items_with_id = enqueued_items_with_sequence
+    enqueued_items_with_ids = enqueued_items_with_sequence
+
+    def _enqueued_items(self, limit, with_sequence):
+        columns = 'data' if not with_sequence else 'data, id'
+        sql = ('select %s from task where queue=? order by priority desc, id'
+               % (columns,))
         params = (self.name,)
         if limit is not None:
             sql += ' limit ?'
             params = (self.name, limit)
 
+        if with_sequence:
+            return [(data, tid) for data, tid in
+                    self.sql(sql, params, results=True)]
         return [i for i, in self.sql(sql, params, results=True)]
+
+    def get_task_by_sequence(self, sequence):
+        """Return the pending task data for the given sequence, if present."""
+        result = self.sql('select data from task where queue=? and id=?',
+                          (self.name, sequence), results=True)
+        return result[0][0] if result else None
+
+    get_task_by_id = get_task_by_sequence
 
     def flush_queue(self):
         self.sql('delete from task where queue=?', (self.name,), commit=True)

@@ -1992,6 +1992,11 @@ Result
 
         Returns the unique id of the corresponding task.
 
+    .. py:attribute:: sequence
+
+        Returns the persistent queue sequence number assigned when the task
+        was enqueued, if the storage backend supports sequences.
+
     .. py:method:: is_ready()
 
         :returns: whether the task result value is available.
@@ -2446,7 +2451,9 @@ Huey comes with several built-in storage implementations:
     :param bool strict_fifo: ensure that the task queue behaves as a strict
         FIFO. By default, Sqlite may reuse rowids for deleted tasks, which can
         cause tasks to be run in a different order than the order in which they
-        were enqueued.
+        were enqueued. Existing databases are upgraded in place, preserving
+        pending task ids, and the sequence is retained across flushes and
+        re-opens.
     :param bool create_tables: create tables if they do not exist.
     :param kwargs: Additional keyword arguments passed to the ``sqlite3``
         connection constructor.
@@ -2467,7 +2474,9 @@ Huey comes with several built-in storage implementations:
     :param bool strict_fifo: ensure that the task queue behaves as a strict
         FIFO. By default, Sqlite may reuse rowids for deleted tasks, which can
         cause tasks to be run in a different order than the order in which they
-        were enqueued.
+        were enqueued. Existing databases are upgraded in place, preserving
+        pending task ids, and the sequence is retained across flushes and
+        re-opens.
     :param bool create_tables: create tables if they do not exist.
     :param kwargs: Additional keyword arguments passed to
         ``cysqlite.connect()``.
@@ -2543,4 +2552,3 @@ Huey comes with several built-in storage implementations:
 
 .. autoclass:: huey.storage.BaseStorage
    :members:
-

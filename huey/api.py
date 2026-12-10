@@ -314,9 +314,11 @@ class Huey(object):
         self._emit(S.SIGNAL_ENQUEUED, task)
 
         if self._immediate:
+            task.sequence = None
             self.execute(task)
         else:
-            self.storage.enqueue(self.serialize_task(task), task.priority)
+            task.sequence = self.storage.enqueue(
+                self.serialize_task(task), task.priority)
 
         if not self.results:
             return
@@ -371,9 +373,20 @@ class Huey(object):
         return results
 
     def dequeue(self):
-        data = self.storage.dequeue()
+        dequeue_with_sequence = getattr(
+            self.storage, 'dequeue_with_sequence', None)
+        if dequeue_with_sequence is None:
+            data = self.storage.dequeue()
+            sequence = None
+        else:
+            result = dequeue_with_sequence()
+            if result is None:
+                return
+            data, sequence = result
         if data is not None:
-            return self.deserialize_task(data)
+            task = self.deserialize_task(data)
+            task.sequence = sequence
+            return task
 
     def put(self, key, data):
         return self.storage.put_data(key, self.serializer.serialize(data))
@@ -821,6 +834,7 @@ class Task(object):
         self.expires_resolved = expires_resolved
         self.timeout = timeout if timeout is not None else self.default_timeout
         self.chord_config = chord_config
+        self.sequence = None
         self._deadline = None
 
         self.on_complete = on_complete
@@ -1217,6 +1231,10 @@ class Result(object):
     @property
     def id(self):
         return self.task.id
+
+    @property
+    def sequence(self):
+        return self.task.sequence
 
     def __call__(self, *args, **kwargs):
         return self.get(*args, **kwargs)

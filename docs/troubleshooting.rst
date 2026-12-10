@@ -157,6 +157,11 @@ Tasks running out of order
 
         huey = SqliteHuey('my-app', filename='huey.db', strict_fifo=True)
 
+    Existing databases are upgraded in place the first time they are opened
+    with ``strict_fifo=True``. Pending tasks keep their original ids and
+    priority order, and the sequence is persisted, so draining the queue or
+    re-opening the database does not cause ids to be reused.
+
     With Redis storage, the default ``RedisHuey`` uses a list and preserves
     insertion order. ``PriorityRedisHuey`` orders by priority score.
     :py:class:`PostgresHuey` orders by priority, then by a ``bigserial`` id,

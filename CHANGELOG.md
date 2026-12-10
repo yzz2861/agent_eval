@@ -5,6 +5,12 @@ Changelog
 
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
+* Upgrade an existing SQLite task table in-place when ``strict_fifo=True``.
+  Pending tasks keep their ids and priority order, and the persistent sequence
+  is retained across queue flushes and database re-opens so ids are not reused.
+  The sqlite storage returns the assigned sequence from ``enqueue()`` and
+  exposes it on dequeued tasks and results for reconciliation.
+
 ## 3.5.4
 
 * Fix possible hang if worker holding the stop flag was killed while holding

@@ -35,6 +35,7 @@ from huey.api import chord
 from huey.constants import EmptyData
 from huey.exceptions import ConfigurationError
 from huey.storage import FileStorage
+from huey.storage import SqliteStorage
 from huey.tests.base import BaseTestCase
 from huey.tests.base import CI
 from huey.tests.base import slow_test
@@ -610,6 +611,81 @@ class TestSqliteStorage(StorageTests, BaseTestCase):
                                    ('index', 'task'))
         self.assertEqual([r[0] for r in curs.fetchall()],
                          ['task_queue_priority_id'])
+
+    def test_strict_fifo_upgrades_existing_database(self):
+        filename = 'huey_upgrade.db'
+        for suffix in ('', '-wal', '-shm'):
+            if os.path.exists(filename + suffix):
+                os.unlink(filename + suffix)
+
+        legacy = SqliteStorage('huey', filename=filename, strict_fifo=False)
+        ids = []
+        for i, priority in enumerate((0, 3, 0, 1, 0)):
+            ids.append(legacy.enqueue(b'item-%d' % i, priority))
+        legacy.dequeue()  # Remove the highest-priority task.
+        legacy.close()
+
+        upgraded = SqliteStorage('huey', filename=filename, strict_fifo=True)
+        try:
+            schema = upgraded.conn.execute(
+                "select sql from sqlite_master where name = 'task'").fetchone()
+            self.assertIn('autoincrement', schema[0].lower())
+            self.assertEqual(
+                upgraded.conn.execute(
+                    'select id, data from task '
+                    'order by priority desc, id').fetchall(),
+                [(ids[3], b'item-3'), (ids[0], b'item-0'),
+                 (ids[2], b'item-2'), (ids[4], b'item-4')])
+
+            # The historical ids are still usable for reconciliation, and new
+            # tasks are allocated above the old high-water mark.
+            new_id = upgraded.enqueue(b'item-5')
+            self.assertGreater(new_id, max(ids))
+            self.assertEqual(upgraded.get_task_by_sequence(new_id), b'item-5')
+            self.assertEqual(
+                upgraded.enqueued_items_with_sequence(2),
+                [(b'item-3', ids[3]), (b'item-0', ids[0])])
+            self.assertEqual(upgraded.dequeue_with_sequence(),
+                             (b'item-3', ids[3]))
+        finally:
+            upgraded.close()
+
+        # Neither flushing nor re-opening resets the sequence.
+        upgraded = SqliteStorage('huey', filename=filename, strict_fifo=True)
+        try:
+            upgraded.flush_queue()
+            upgraded.close()
+            upgraded = SqliteStorage('huey', filename=filename,
+                                     strict_fifo=True)
+            newer_id = upgraded.enqueue(b'item-6')
+            self.assertGreater(newer_id, new_id)
+        finally:
+            upgraded.close()
+            for suffix in ('', '-wal', '-shm'):
+                if os.path.exists(filename + suffix):
+                    os.unlink(filename + suffix)
+
+    def test_strict_fifo_preserves_sequence_of_drained_database(self):
+        filename = 'huey_drained.db'
+        for suffix in ('', '-wal', '-shm'):
+            if os.path.exists(filename + suffix):
+                os.unlink(filename + suffix)
+
+        legacy = SqliteStorage('huey', filename=filename, strict_fifo=False)
+        ids = [legacy.enqueue(b'item-%d' % i) for i in range(3)]
+        while legacy.dequeue() is not None:
+            pass
+        legacy.flush_queue()
+        legacy.close()
+
+        upgraded = SqliteStorage('huey', filename=filename, strict_fifo=True)
+        try:
+            self.assertGreater(upgraded.enqueue(b'item-3'), max(ids))
+        finally:
+            upgraded.close()
+            for suffix in ('', '-wal', '-shm'):
+                if os.path.exists(filename + suffix):
+                    os.unlink(filename + suffix)
 
 
 @unittest.skipIf(cysqlite is None, 'requires cysqlite')
