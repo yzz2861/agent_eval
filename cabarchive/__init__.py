@@ -8,3 +8,13 @@
 from cabarchive.file import CabFile
 from cabarchive.archive import CabArchive
 from cabarchive.errors import CorruptionError, NotSupportedError
+from cabarchive.patch import CabPatchCache, CabView
+
+__all__ = [
+    "CabFile",
+    "CabArchive",
+    "CabPatchCache",
+    "CabView",
+    "CorruptionError",
+    "NotSupportedError",
+]

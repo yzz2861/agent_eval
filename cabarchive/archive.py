@@ -60,10 +60,13 @@ class CabArchive(dict):
         dict.__init__(self)
 
         self.set_id: int = 0  #: The "Set ID" used for multi-file archives
+        self.parse_stats: dict[str, int] = {}
 
         # load archive
         if buf:
-            CabArchiveParser(self, flattern=flattern).parse(buf)
+            parser = CabArchiveParser(self, flattern=flattern)
+            parser.parse(buf)
+            self.parse_stats = parser.stats
 
     def __setitem__(self, key: str, val: CabFile) -> None:
         assert isinstance(key, str)
@@ -83,7 +86,15 @@ class CabArchive(dict):
             NotSupportedError: The format was not supported, e.g. unknown compression.
 
         """
-        CabArchiveParser(self).parse(buf)
+        parser = CabArchiveParser(self)
+        parser.parse(buf)
+        self.parse_stats = parser.stats
+
+    def snapshot(self):
+        """Return an immutable point-in-time view of this archive members."""
+        from cabarchive.patch import CabView
+
+        return CabView(self)
 
     def find_file(self, glob: str) -> Optional[CabFile]:
         """Gets a file from the archive using a glob.
