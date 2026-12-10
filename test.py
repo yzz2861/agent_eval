@@ -1,8 +1,9 @@
-import os, io, npy_append_array, threading
+import os, io, npy_append_array, threading, hashlib
 import numpy as np
 from itertools import product
 from pathlib import Path
 from npy_append_array import NpyAppendArray
+from npy_append_array.format import _write_array_header
 
 tmpfile = Path('./tmp/tmp.npy')
 tmpfile.unlink(missing_ok=True)
@@ -80,6 +81,130 @@ for fortran_order in [False, True]:
         )[:half_array_size if zerofill_incomplete else data_length])
 
 tmpfile.unlink()
+
+# zero-width arrays store only a header. Their logical shape must remain
+# recoverable even when unrelated bytes are appended after that header.
+def write_zero_width_header(path, shape, fortran_order, header_size=None):
+    with open(path, 'wb' if header_size is None else 'rb+') as fp:
+        if header_size is not None:
+            fp.seek(0)
+        _write_array_header(fp, {
+            'shape': shape,
+            'fortran_order': fortran_order,
+            'descr': '<i8'
+        }, header_len=header_size)
+        return fp.tell()
+
+class ZeroWidthShape:
+    def __init__(self, shape, dtype):
+        self.shape = shape
+        self.dtype = np.dtype(dtype)
+
+    def astype(self, dtype, copy=False):
+        return self
+
+    def flatten(self, order=None):
+        return self
+
+    def tofile(self, fp):
+        return None
+
+for fortran_order in [False, True]:
+    zero_width_shapes = (
+        [(0, 5), (0, 8), (0, 11)] if fortran_order
+        else [(5, 0), (8, 0), (11, 0)]
+    )
+    zero_row_shape = (7, 0) if fortran_order else (0, 7)
+    header_size = write_zero_width_header(
+        tmpfile, zero_width_shapes[0], fortran_order
+    )
+
+    report = npy_append_array.recover(tmpfile, return_report=True)
+    assert report.confirmed_shape == zero_width_shapes[0]
+    assert report.expected_data_length == 0
+    assert report.data_length == 0
+    assert report.isolated_tail_size == 0
+    assert report.unconfirmed_shape_change is False
+    assert report.header_rewritten is False
+    assert tmpfile.stat().st_size == header_size
+
+    write_zero_width_header(
+        tmpfile, zero_row_shape, fortran_order, header_size
+    )
+    zero_row_report = npy_append_array.recover(tmpfile, return_report=True)
+    assert zero_row_report.confirmed_shape == zero_row_shape
+    assert zero_row_report.unconfirmed_shape_change is False
+    assert zero_row_report.header_rewritten is False
+
+    for shape_index, shape in enumerate(zero_width_shapes):
+        write_zero_width_header(tmpfile, shape, fortran_order, header_size)
+
+        first_report = npy_append_array.recover(
+            tmpfile, return_report=True
+        )
+        second_report = npy_append_array.recover(
+            tmpfile, return_report=True
+        )
+        with NpyAppendArray(tmpfile) as npaa:
+            assert npaa.shape == shape
+            assert npaa.fortran_order == fortran_order
+
+        assert first_report.confirmed_shape == shape
+        assert second_report.confirmed_shape == shape
+        assert first_report.expected_data_length == 0
+        assert second_report.data_length == 0
+        assert first_report.isolated_tail_size == 0
+        assert second_report.isolated_tail_size == 0
+        assert first_report.unconfirmed_shape_change is False
+        assert second_report.unconfirmed_shape_change is False
+        assert npy_append_array.recover(tmpfile) is True
+        assert tmpfile.stat().st_size == header_size
+
+        if shape_index < len(zero_width_shapes) - 1:
+            next_shape = zero_width_shapes[shape_index + 1]
+            append_shape = (
+                (*next_shape[:-1], next_shape[-1] - shape[-1]) if fortran_order
+                else (next_shape[0] - shape[0], *next_shape[1:])
+            )
+            with NpyAppendArray(tmpfile) as npaa:
+                npaa.append(ZeroWidthShape(append_shape, np.int64))
+            with NpyAppendArray(tmpfile) as npaa:
+                assert npaa.shape == next_shape
+                assert npaa.fortran_order == fortran_order
+            assert tmpfile.stat().st_size == header_size
+
+    for shape in zero_width_shapes:
+        write_zero_width_header(tmpfile, shape, fortran_order, header_size)
+        with open(tmpfile, 'ab') as fp:
+            fp.write(b'abc')
+
+        report = npy_append_array.recover(tmpfile, return_report=True)
+        repeated_report = npy_append_array.recover(
+            tmpfile, return_report=True
+        )
+
+        assert report.confirmed_shape == shape
+        assert report.expected_data_length == 0
+        assert report.data_length == 0
+        assert report.isolated_tail_size == 3
+        assert report.isolated_tail_sha256 == hashlib.sha256(
+            b'abc'
+        ).hexdigest()
+        assert report.unconfirmed_shape_change is True
+        assert report.header_rewritten is False
+        assert Path(report.isolated_tail_path).read_bytes() == b'abc'
+        assert repeated_report.confirmed_shape == shape
+        assert repeated_report.isolated_tail_size == 0
+        assert repeated_report.unconfirmed_shape_change is False
+        assert tmpfile.stat().st_size == header_size
+
+        with NpyAppendArray(tmpfile) as npaa:
+            assert npaa.shape == shape
+            assert npaa.fortran_order == fortran_order
+
+        Path(report.isolated_tail_path).unlink()
+
+tmpfile.unlink(missing_ok=True)
 
 # test regular append for C order and Fortran arrays
 for (

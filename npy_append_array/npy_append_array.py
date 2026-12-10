@@ -1,4 +1,8 @@
-import os, tempfile, threading
+import hashlib
+import os
+import tempfile
+import threading
+from dataclasses import dataclass
 from numpy.lib import format
 from .format import _read_array_header, _write_array_header, write_array
 from io import BytesIO, SEEK_END, SEEK_SET
@@ -6,6 +10,58 @@ from io import BytesIO, SEEK_END, SEEK_SET
 # since the default dtype is int32 there, even on 64 bit systems, see
 # https://stackoverflow.com/q/36278590
 from math import prod, ceil
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    filename: str
+    confirmed_shape: tuple
+    fortran_order: bool
+    dtype: object
+    expected_data_length: int
+    data_length: int
+    isolated_tail_path: str
+    isolated_tail_size: int
+    isolated_tail_sha256: str
+    unconfirmed_shape_change: bool
+    header_rewritten: bool
+    zerofill_incomplete: bool
+
+
+def _is_zero_width_shape(shape, fortran_order):
+    non_append_axes = slice(None, -1) if fortran_order else slice(1, None)
+    return any(dimension == 0 for dimension in shape[non_append_axes])
+
+
+def _isolate_zero_width_tail(fp, header_size, tail_size, filename):
+    dirname, basename = os.path.split(filename)
+    tail_fp = tempfile.NamedTemporaryFile(
+        prefix=basename + ".", suffix=".quarantine", dir=dirname,
+        delete=False
+    )
+    digest = hashlib.sha256()
+    remaining = tail_size
+
+    try:
+        fp.seek(header_size, SEEK_SET)
+        while remaining > 0:
+            chunk = fp.read(min(16 * 1024 ** 2, remaining))
+            if not chunk:
+                raise ValueError("unexpected end of file while isolating tail")
+            digest.update(chunk)
+            tail_fp.write(chunk)
+            remaining -= len(chunk)
+        tail_fp.close()
+    except BaseException:
+        tail_fp.close()
+        try:
+            os.unlink(tail_fp.name)
+        except OSError:
+            pass
+        raise
+
+    return tail_fp.name, tail_size, digest.hexdigest()
+
 
 class _HeaderInfo():
     def __init__(self, fp):
@@ -90,14 +146,54 @@ def ensure_appendable(filename, inplace=False):
 
     return True
 
-def recover(filename, zerofill_incomplete=False):
+def recover(filename, zerofill_incomplete=False, return_report=False):
     with open(filename, mode="rb+") as fp:
         hi = _HeaderInfo(fp)
         shape, fortran_order, dtype = hi.shape, hi.fortran_order, hi.dtype
         header_size, data_length = hi.header_size, hi.data_length
 
+        def make_report(
+            confirmed_shape, expected_data_length, recovered_data_length,
+            isolated_tail_path=None, isolated_tail_size=0,
+            isolated_tail_sha256=None, unconfirmed_shape_change=False,
+            header_rewritten=False
+        ):
+            return RecoveryReport(
+                filename=filename,
+                confirmed_shape=tuple(confirmed_shape),
+                fortran_order=fortran_order,
+                dtype=dtype,
+                expected_data_length=expected_data_length,
+                data_length=recovered_data_length,
+                isolated_tail_path=isolated_tail_path,
+                isolated_tail_size=isolated_tail_size,
+                isolated_tail_sha256=isolated_tail_sha256,
+                unconfirmed_shape_change=unconfirmed_shape_change,
+                header_rewritten=header_rewritten,
+                zerofill_incomplete=zerofill_incomplete
+            )
+
         if not hi.needs_recovery:
-            return True
+            report = make_report(
+                shape, prod(shape) * dtype.itemsize, data_length
+            )
+            return report if return_report else True
+
+        if _is_zero_width_shape(shape, fortran_order):
+            tail_path, tail_size, tail_sha256 = _isolate_zero_width_tail(
+                fp, header_size, data_length, filename
+            )
+            fp.truncate(header_size)
+            report = make_report(
+                confirmed_shape=shape,
+                expected_data_length=0,
+                recovered_data_length=0,
+                isolated_tail_path=tail_path,
+                isolated_tail_size=tail_size,
+                isolated_tail_sha256=tail_sha256,
+                unconfirmed_shape_change=True
+            )
+            return report if return_report else True
 
         if not hi.is_appendable:
             msg = "header not appendable, please call ensure_appendable first"
@@ -129,7 +225,15 @@ def recover(filename, zerofill_incomplete=False):
             "descr": format.dtype_to_descr(dtype)
         }, header_len=header_size)
 
-    return True
+        report = make_report(
+            confirmed_shape=new_shape,
+            expected_data_length=data_length,
+            recovered_data_length=data_length,
+            header_rewritten=True
+        )
+
+    return report if return_report else True
+
 
 class NpyAppendArray:
     fp = None

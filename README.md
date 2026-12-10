@@ -30,6 +30,18 @@ Alternatively, to squeeze out the as much information from the file as
 possible, `zerofill_incomplete=True` can be used, which fills the incomplete
 last append axis item with zeros.
 
+Zero-width arrays are handled separately. A zero width on a non-growth axis
+means that the array contains no payload bytes, while the growth axis still
+keeps a meaningful business count in the header. Such a healthy file therefore
+consists only of its NPY header. If bytes follow that header, they cannot be
+interpreted as array rows: the header shape is retained as the confirmed
+shape, the bytes are streamed to a `.quarantine` sidecar file, and the shape
+change is reported as unconfirmed. Recovery is idempotent and does not create
+a data-sized in-memory array. Pass `return_report=True` to `recover` for the
+confirmed shape, recovered data length, quarantine path, quarantine size, and
+SHA-256 digest. A zero-length growth axis (zero rows) remains distinct from a
+zero-width non-growth axis and follows the normal recovery path.
+
 Raises `ValueError` instead of `TypeError` since version 0.9.14 to be more
 consistent with Numpy.
 
