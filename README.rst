@@ -185,6 +185,32 @@ Pass the ``-s`` or ``--strict`` argument, or as:
 
     tags = exifread.process_file(file_handle, strict=True)
 
+PNG Chunk Integrity
+===================
+
+PNG chunks include a CRC over the chunk type and payload. Valid PNG files keep
+the same ``process_file`` result. In strict mode, an ``eXIf`` chunk with a
+mismatched CRC or a missing chunk end raises
+``PngChunkChecksumMismatchError`` or ``PngChunkTruncatedError``.
+
+Use ``extract_png_metadata`` when the receiving program needs to record the
+selected chunk's final state instead of relying only on an exception:
+
+.. code-block:: python
+
+    from exifread import extract_png_metadata
+
+    result = extract_png_metadata("device.png", builtin_types=True)
+    result["status"]          # "verified", "checksum_mismatch",
+                             # or "chunk_end_missing"
+    result["device_name"]     # Image Model, falling back to Image Make
+    result["manifest_eligible"]
+
+The chunk evidence is also available as ``result.evidence``, including the
+offsets, stored and calculated CRCs, and an error message. The walker seeks
+over unselected chunks such as large ``IDAT`` image data and reads only the
+selected metadata chunk while checking its CRC.
+
 Built-in Types
 ==============
 

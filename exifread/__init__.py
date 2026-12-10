@@ -7,7 +7,16 @@ from typing import Any, BinaryIO, Dict
 
 from exifread.core.exceptions import ExifNotFound, InvalidExif
 from exifread.core.exif_header import ExifHeader
-from exifread.core.find_exif import determine_type, get_endian_str
+from exifread.core.find_exif import determine_type_detailed, get_endian_str
+from exifread.core.png import (
+    PngChunkEvidence,
+    PngChunkStatus,
+    PngMetadataResult,
+    extract_png_metadata,
+    inspect_png_chunk,
+    strict_error_for_evidence,
+    verify_png_chunk,
+)
 from exifread.core.xmp import find_xmp_data
 from exifread.exif_log import get_logger
 from exifread.serialize import convert_types
@@ -16,6 +25,17 @@ from exifread.tags import DEFAULT_STOP_TAG
 __version__ = "3.5.1"
 
 logger = get_logger()
+
+__all__ = [
+    "DEFAULT_STOP_TAG",
+    "PngChunkEvidence",
+    "PngChunkStatus",
+    "PngMetadataResult",
+    "extract_png_metadata",
+    "inspect_png_chunk",
+    "process_file",
+    "verify_png_chunk",
+]
 
 
 def _extract_xmp_data(hdr: ExifHeader, fh: BinaryIO):
@@ -70,13 +90,19 @@ def process_file(
         fh.seek(0)
 
     try:
-        offset, endian_bytes, fake_exif = determine_type(fh)
+        detection = determine_type_detailed(fh)
     except ExifNotFound as err:
         logger.warning(err)
         return {}
     except InvalidExif as err:
         logger.debug(err)
         return {}
+
+    offset, endian_bytes, fake_exif, png_chunk = detection
+    if strict and png_chunk is not None:
+        chunk_error = strict_error_for_evidence(png_chunk)
+        if chunk_error is not None:
+            raise chunk_error
 
     endian_str, endian_type = get_endian_str(endian_bytes)
     # deal with the EXIF info we found

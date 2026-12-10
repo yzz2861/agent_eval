@@ -1,16 +1,26 @@
 """Utilities to find the EXIF offset and endian."""
 
 import struct
-from typing import BinaryIO, Dict, Tuple
+from typing import BinaryIO, Dict, NamedTuple, Optional, Tuple
 
 from exifread.core.exceptions import ExifNotFound, InvalidExif
 from exifread.core.heic import HEICExifFinder, find_heic_tiff
 from exifread.core.jpeg import find_jpeg_exif
 from exifread.core.jxl import JXLExifFinder
+from exifread.core.png import PngChunkEvidence, inspect_png_chunk
 from exifread.core.utils import ord_
 from exifread.exif_log import get_logger
 
 logger = get_logger()
+
+
+class TypeDetection(NamedTuple):
+    """Format detection result, including PNG chunk evidence when available."""
+
+    offset: int
+    endian: bytes
+    fake_exif: int
+    png_chunk: Optional[PngChunkEvidence] = None
 
 
 ENDIAN_TYPES: Dict[str, str] = {
@@ -77,6 +87,23 @@ def find_png_exif(fh: BinaryIO, data: bytes) -> Tuple[int, bytes]:
     raise ExifNotFound("PNG file does not have exif data.")
 
 
+def find_png_exif_checked(
+    fh: BinaryIO, data: bytes
+) -> Tuple[int, bytes, PngChunkEvidence]:
+    """Find ``eXIf`` and verify the final state of that selected chunk."""
+    evidence = inspect_png_chunk(
+        fh,
+        auto_seek=False,
+        verify_signature=False,
+        start_offset=8,
+    )
+    endian_bytes = evidence.payload[:1] if evidence.payload else b""
+    if not endian_bytes:
+        fh.seek(evidence.data_offset)
+        endian_bytes = fh.read(1)
+    return evidence.data_offset, endian_bytes, evidence
+
+
 def find_jxl_exif(fh: BinaryIO) -> Tuple[int, bytes]:
     logger.debug("JPEG XL format recognized in data[0:12]")
 
@@ -89,9 +116,10 @@ def find_jxl_exif(fh: BinaryIO) -> Tuple[int, bytes]:
     raise ExifNotFound("JPEG XL file does not have exif data.")
 
 
-def determine_type(fh: BinaryIO) -> Tuple[int, bytes, int]:
+def determine_type_detailed(fh: BinaryIO) -> TypeDetection:
     # by default do not fake an EXIF beginning
     fake_exif = 0
+    png_chunk: Optional[PngChunkEvidence] = None
 
     data = fh.read(12)
     if data[0:2] in [b"II", b"MM"]:
@@ -110,9 +138,15 @@ def determine_type(fh: BinaryIO) -> Tuple[int, bytes, int]:
         # it's a JPEG file
         offset, endian, fake_exif = find_jpeg_exif(fh, data, fake_exif)
     elif data[0:8] == b"\x89PNG\r\n\x1a\n":
-        offset, endian = find_png_exif(fh, data)
+        offset, endian, png_chunk = find_png_exif_checked(fh, data)
     elif data == b"\0\0\0\x0cJXL\x20\x0d\x0a\x87\x0a":
         offset, endian = find_jxl_exif(fh)
     else:
         raise ExifNotFound("File format not recognized.")
-    return offset, endian, fake_exif
+
+    return TypeDetection(offset, endian, fake_exif, png_chunk)
+
+
+def determine_type(fh: BinaryIO) -> Tuple[int, bytes, int]:
+    detection = determine_type_detailed(fh)
+    return detection.offset, detection.endian, detection.fake_exif
