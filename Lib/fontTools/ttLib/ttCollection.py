@@ -1,20 +1,317 @@
-from fontTools.ttLib.ttFont import TTFont
-from io import BytesIO
-import struct
+from __future__ import annotations
+
 import logging
+import os
+import struct
 from contextlib import contextmanager
+from dataclasses import dataclass
+from io import BytesIO
+
+from fontTools.misc.timeTools import timestampNow
+from fontTools.ttLib import TTLibError
 from fontTools.ttLib.sfnt import (
+    SFNTReader,
     TTC_V1,
     TTC_V1_1,
     TTC_V2,
     TTC_V2_1,
+    sfntDirectoryEntrySize,
+    sfntDirectorySize,
     readTTCHeader,
     writeTTCHeader,
 )
 from fontTools.ttLib.tables.D_S_I_G_ import table_D_S_I_G_
-from fontTools.misc.timeTools import timestampNow
+from fontTools.ttLib.ttFont import TTFont
 
 log = logging.getLogger(__name__)
+
+
+class TTCError(TTLibError):
+    """Base class for member-level errors found while reading a TTC."""
+
+
+class TTCMemberError(TTCError):
+    """A font member's own sfnt directory or header is unreadable."""
+
+    def __init__(self, message, offset=None):
+        super().__init__(message)
+        self.offset = offset
+
+
+class TTCSharedTableError(TTCError):
+    """A table referenced by an otherwise readable font member is unavailable."""
+
+    def __init__(self, message, tables, offsets):
+        super().__init__(message)
+        self.tables = tuple(tables)
+        self.offsets = tuple(offsets)
+
+
+class TTCTableError(TTCSharedTableError):
+    pass
+
+
+@dataclass(frozen=True)
+class TTCMember:
+    index: int
+    offset: int
+    sfntVersion: bytes | None = None
+    numTables: int | None = None
+    tableTags: tuple[str, ...] = ()
+    error: Exception | None = None
+    errorOffset: int | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+    @property
+    def missingTables(self) -> tuple[str, ...]:
+        if not isinstance(self.error, TTCSharedTableError):
+            return ()
+        return tuple(self.error.tables)
+
+    @property
+    def tableOffset(self) -> int | None:
+        if isinstance(self.error, TTCSharedTableError):
+            return self.errorOffset
+        return None
+
+    @property
+    def missingTableOffsets(self) -> tuple[int, ...]:
+        if isinstance(self.error, TTCSharedTableError):
+            return self.error.offsets
+        return ()
+
+
+@dataclass(frozen=True)
+class _TableReference:
+    tag: str
+    offset: int
+    length: int
+
+
+class _SharedStream:
+    def __init__(self, file):
+        self.file = file
+
+    def close(self):
+        pass
+
+    def __getattr__(self, name):
+        return getattr(self.file, name)
+
+
+class TTCollectionReader:
+    """Member-level reader for TrueType and OpenType Collection files.
+
+    Unlike :class:`TTCollection`, this reader does not instantiate every font
+    when it opens a collection. It scans the font directory once so damaged
+    members keep their original indices, while healthy members can be opened or
+    exported independently.
+    """
+
+    def __init__(self, file, *, useLegacyFonts=False, validateTables=True):
+        self._closeStream = False
+        if not hasattr(file, "read"):
+            file = open(file, "rb")
+            self._closeStream = True
+        self.file = _SharedStream(file)
+        self._useLegacyFonts = useLegacyFonts
+        self._validateTables = validateTables
+        self.header = readTTCHeader(file)
+        if useLegacyFonts or not hasattr(self.header, "offsetTable2"):
+            offsets = self.header.offsetTable
+        else:
+            offsets = self.header.offsetTable2
+        self._offsets = tuple(offsets)
+        self.members = tuple(
+            self._readMember(index, offset)
+            for index, offset in enumerate(self._offsets)
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def close(self):
+        if self._closeStream:
+            self.file.file.close()
+
+    def __len__(self):
+        return len(self.members)
+
+    def __iter__(self):
+        return iter(self.members)
+
+    def __getitem__(self, index):
+        return self.members[index]
+
+    def inventory(self):
+        return list(self.members)
+
+    def _fileSize(self):
+        current = self.file.tell()
+        self.file.seek(0, os.SEEK_END)
+        size = self.file.tell()
+        self.file.seek(current)
+        return size
+
+    def _readMember(self, index, offset):
+        errorOffset = None
+        try:
+            self.file.seek(offset)
+            header = self.file.read(sfntDirectorySize)
+            if len(header) != sfntDirectorySize:
+                failureOffset = min(self._fileSize(), offset + len(header))
+                raise TTCMemberError(
+                    "unexpected end of font %d header at offset %d: expected %d "
+                    "bytes but got %d"
+                    % (index, offset, sfntDirectorySize, len(header)),
+                    offset=failureOffset,
+                )
+            version, numTables = struct.unpack(">4sH", header[:6])
+            if version not in (b"\x00\x01\x00\x00", b"OTTO", b"true"):
+                raise TTCMemberError(
+                    "font %d at offset %d has bad sfnt version %r"
+                    % (index, offset, version),
+                    offset=offset,
+                )
+
+            directoryOffset = self.file.tell()
+            directory = self.file.read(numTables * sfntDirectoryEntrySize)
+            expectedDirectorySize = numTables * sfntDirectoryEntrySize
+            if len(directory) != expectedDirectorySize:
+                raise TTCMemberError(
+                    "unexpected end of font %d table directory at offset %d: "
+                    "expected %d bytes but got %d"
+                    % (
+                        index,
+                        directoryOffset,
+                        expectedDirectorySize,
+                        len(directory),
+                    ),
+                    offset=min(self.file.tell(), directoryOffset + len(directory)),
+                )
+
+            tables = []
+            tags = []
+            for entryIndex in range(numTables):
+                entry = directory[
+                    entryIndex
+                    * sfntDirectoryEntrySize : (entryIndex + 1)
+                    * sfntDirectoryEntrySize
+                ]
+                tag, checksum, tableOffset, length = struct.unpack(">4sLLL", entry)
+                tag = tag.decode("latin-1")
+                tags.append(tag)
+                tables.append(_TableReference(tag, tableOffset, length))
+
+            error = None
+            if self._validateTables:
+                fileSize = self._fileSize()
+                missing = [
+                    table
+                    for table in tables
+                    if table.offset > fileSize or table.offset < 0
+                    or table.length > fileSize - table.offset
+                ]
+                if missing:
+                    first = missing[0]
+                    error = TTCTableError(
+                        "font %d references unavailable table '%s' at offset %d"
+                        % (index, first.tag, first.offset),
+                        tables=[table.tag for table in missing],
+                        offsets=[table.offset for table in missing],
+                    )
+                    errorOffset = first.offset
+
+            return TTCMember(
+                index=index,
+                offset=offset,
+                sfntVersion=version,
+                numTables=numTables,
+                tableTags=tuple(tags),
+                error=error,
+                errorOffset=errorOffset,
+            )
+        except TTCError as error:
+            errorOffset = error.offset if error.offset is not None else self.file.tell()
+            return TTCMember(
+                index=index,
+                offset=offset,
+                error=error,
+                errorOffset=errorOffset,
+            )
+
+    def _requireMember(self, index):
+        member = self.members[index]
+        if member.error is not None:
+            raise member.error
+        return member
+
+    def openFont(self, index, *, lazy=True, **kwargs):
+        self._requireMember(index)
+        return TTFont(
+            self.file,
+            fontNumber=index,
+            lazy=lazy,
+            _useLegacyTTC=self._useLegacyFonts,
+            **kwargs,
+        )
+
+    def exportFont(self, index, file, *, chunkSize=1024 * 1024):
+        self._requireMember(index)
+        closeStream = False
+        if not hasattr(file, "write"):
+            file = open(file, "wb")
+            closeStream = True
+        reader = SFNTReader(
+            self.file,
+            fontNumber=index,
+            _useLegacyTTC=self._useLegacyFonts,
+        )
+        header = struct.pack(
+            ">4sHHHH",
+            reader.sfntVersion.encode("latin-1")
+            if isinstance(reader.sfntVersion, str)
+            else reader.sfntVersion,
+            len(reader.tables),
+            reader.searchRange,
+            reader.entrySelector,
+            reader.rangeShift,
+        )
+        file.write(header)
+        tableOffset = sfntDirectorySize + len(reader.tables) * sfntDirectoryEntrySize
+        directory = []
+        for tag, entry in reader.tables.items():
+            directory.append(
+                struct.pack(
+                    ">4sLLL",
+                    str(tag).encode("latin-1"),
+                    entry.checkSum,
+                    tableOffset,
+                    entry.length,
+                )
+            )
+            tableOffset += (entry.length + 3) & ~3
+        file.write(b"".join(directory))
+
+        for entry in reader.tables.values():
+            self.file.seek(entry.offset)
+            remaining = entry.length
+            while remaining:
+                chunk = self.file.read(min(chunkSize, remaining))
+                if not chunk:
+                    raise TTCError("unexpected end of font %d while exporting" % index)
+                file.write(chunk)
+                remaining -= len(chunk)
+            padding = (-entry.length) % 4
+            file.write(b"\0" * padding)
+        if closeStream:
+            file.close()
 
 
 @contextmanager

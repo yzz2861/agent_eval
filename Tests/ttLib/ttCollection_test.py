@@ -1,15 +1,48 @@
 import os
+import struct
+import tracemalloc
 from io import BytesIO
 from itertools import count
 from pathlib import Path
 
 import pytest
+
+import fontTools.ttLib.ttCollection as ttCollectionModule
 from fontTools.misc.textTools import deHexStr
-from fontTools.ttLib import TTCollection, TTFont
-from fontTools.ttLib.sfnt import TTC_V1_1, TTC_V2_1, readTTCHeader
+from fontTools.ttLib import (
+    TTCMemberError,
+    TTCSharedTableError,
+    TTCollection,
+    TTCollectionReader,
+    TTCTableError,
+    TTLibError,
+    TTFont,
+)
+from fontTools.ttLib.sfnt import TTC_V1_1, TTC_V2_1, readTTCHeader, writeTTCHeader
 from fontTools.ttLib.tables.D_S_I_G_ import table_D_S_I_G_
 
 TTX_DATA_DIR = Path(__file__).parent.parent / "ttx" / "data"
+
+
+def _write_ttc(sfnt_data, num_fonts):
+    stream = BytesIO()
+    offsets_offset = writeTTCHeader(stream, num_fonts)
+    offsets = []
+    for _ in range(num_fonts):
+        offsets.append(stream.tell())
+        stream.write(sfnt_data)
+    stream.seek(offsets_offset)
+    stream.write(struct.pack(">%dL" % num_fonts, *offsets))
+    return stream.getvalue()
+
+
+def _single_sfnt():
+    ttc_path = TTX_DATA_DIR / "TestTTC.ttc"
+    font = TTFont(ttc_path, fontNumber=0, lazy=True)
+    stream = BytesIO()
+    font.save(stream)
+    font.close()
+    return stream.getvalue()
 
 
 @pytest.fixture(params=[None, True, False])
@@ -31,6 +64,190 @@ def test_lazy_open_file(lazy):
         assert len(collection) == 2
         assert collection[0]["maxp"].numGlyphs == 6
         assert collection[1]["maxp"].numGlyphs == 6
+
+
+def test_collection_reader_inventory_preserves_bad_member_indices():
+    data = (TTX_DATA_DIR / "TestTTC.ttc").read_bytes()
+    truncated = data[:260]
+
+    with TTCollectionReader(BytesIO(truncated)) as reader:
+        inventory = reader.inventory()
+
+    assert len(inventory) == 2
+    assert [member.index for member in inventory] == [0, 1]
+    assert inventory[0].errorOffset == len(truncated)
+    assert inventory[1].offset == readTTCHeader(BytesIO(data)).offsetTable[1]
+    assert inventory[1].errorOffset == len(truncated)
+    assert all(isinstance(member.error, TTCMemberError) for member in inventory)
+
+
+def test_collection_reader_distinguishes_missing_shared_tables():
+    data = (TTX_DATA_DIR / "TestTTC.ttc").read_bytes()
+
+    with TTCollectionReader(BytesIO(data[:628])) as reader:
+        members = reader.inventory()
+
+    assert len(members) == 2
+    assert members[0].tableTags[0:2] == ("DSIG", "OS/2")
+    assert members[0].missingTables[0] == "cmap"
+    assert members[0].missingTableOffsets[0] == 628
+    assert members[0].errorOffset == 628
+    assert isinstance(members[0].error, TTCSharedTableError)
+    assert isinstance(members[1].error, TTCTableError)
+
+    with pytest.raises(TTCTableError, match="cmap"):
+        reader.openFont(0)
+
+
+def test_collection_reader_can_skip_table_validation():
+    data = (TTX_DATA_DIR / "TestTTC.ttc").read_bytes()
+
+    with TTCollectionReader(BytesIO(data[:628]), validateTables=False) as reader:
+        assert all(member.ok for member in reader)
+        assert reader[0].tableTags[0:2] == ("DSIG", "OS/2")
+
+
+def test_collection_reader_opens_and_exports_healthy_member(tmp_path):
+    data = (TTX_DATA_DIR / "TestTTC.ttc").read_bytes()
+
+    with TTCollectionReader(BytesIO(data)) as reader:
+        with reader.openFont(0) as font:
+            assert font["maxp"].numGlyphs == 6
+
+        output = BytesIO()
+        reader.exportFont(0, output)
+        exported = output.getvalue()
+
+        export_path = tmp_path / "member.ttf"
+        reader.exportFont(1, export_path)
+
+    with TTFont(BytesIO(exported)) as exported_font:
+        assert exported_font["maxp"].numGlyphs == 6
+    with TTFont(export_path) as exported_font:
+        assert exported_font["maxp"].numGlyphs == 6
+
+
+def test_collection_reader_supports_extended_and_legacy_member_lists():
+    ttc_path = TTX_DATA_DIR / "TestTTCv2.ttc"
+
+    with TTCollectionReader(ttc_path) as reader:
+        assert [member.index for member in reader] == [0, 1]
+        with reader.openFont(0) as font:
+            assert font["maxp"].numGlyphs == 6
+
+    with TTCollectionReader(ttc_path, useLegacyFonts=True) as reader:
+        assert [member.index for member in reader] == [0, 1]
+        with reader.openFont(1) as font:
+            assert font["maxp"].numGlyphs == 6
+
+
+def test_collection_reader_does_not_decode_other_members():
+    data = _write_ttc(_single_sfnt(), 150)
+    stream = BytesIO(data)
+
+    created_fonts = []
+    original_init = ttCollectionModule.TTFont.__init__
+
+    def tracking_init(self, *args, **kwargs):
+        created_fonts.append(kwargs["fontNumber"])
+        return original_init(self, *args, **kwargs)
+
+    ttCollectionModule.TTFont.__init__ = tracking_init
+    try:
+        with TTCollectionReader(stream) as reader:
+            assert len(reader) == 150
+            assert all(member.ok for member in reader)
+            assert created_fonts == []
+
+            tracemalloc.start()
+            try:
+                current_before, peak_before = tracemalloc.get_traced_memory()
+                with reader.openFont(73) as font:
+                    assert font["maxp"].numGlyphs == 3
+                current_after, peak_after = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+    finally:
+        ttCollectionModule.TTFont.__init__ = original_init
+
+    assert created_fonts == [73]
+    assert (peak_after - peak_before) < 2 * 1024 * 1024
+    assert current_after >= current_before
+
+
+def test_collection_reader_exports_member_without_decoding_tables():
+    data = _write_ttc(_single_sfnt(), 150)
+
+    created_fonts = []
+    original_init = ttCollectionModule.TTFont.__init__
+
+    def tracking_init(self, *args, **kwargs):
+        created_fonts.append(kwargs["fontNumber"])
+        return original_init(self, *args, **kwargs)
+
+    ttCollectionModule.TTFont.__init__ = tracking_init
+    try:
+        with TTCollectionReader(BytesIO(data)) as reader:
+            output = BytesIO()
+            tracemalloc.start()
+            try:
+                current_before, peak_before = tracemalloc.get_traced_memory()
+                reader.exportFont(73, output)
+                current_after, peak_after = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+    finally:
+        ttCollectionModule.TTFont.__init__ = original_init
+
+    with TTFont(BytesIO(output.getvalue())) as font:
+        assert font["maxp"].numGlyphs == 3
+    assert created_fonts == []
+    assert (peak_after - peak_before) < 2 * 1024 * 1024
+    assert current_after >= current_before
+
+
+def test_collection_reader_inventory_is_bounded_for_150_members():
+    data = _write_ttc(_single_sfnt(), 150)
+
+    tracemalloc.start()
+    try:
+        current_before, peak_before = tracemalloc.get_traced_memory()
+        with TTCollectionReader(BytesIO(data)) as reader:
+            current_after, peak_after = tracemalloc.get_traced_memory()
+            assert len(reader) == 150
+            assert reader[149].index == 149
+    finally:
+        tracemalloc.stop()
+
+    assert (peak_after - peak_before) < 2 * 1024 * 1024
+    assert current_after >= current_before
+
+
+def test_collection_reader_truncated_member_directory_keeps_later_indices():
+    data = _write_ttc(_single_sfnt(), 150)
+    reader = TTCollectionReader(BytesIO(data))
+    target_offset = reader[74].offset
+    reader.close()
+
+    with TTCollectionReader(BytesIO(data[: target_offset + 8])) as reader:
+        assert len(reader) == 150
+        assert reader[73].ok
+        assert isinstance(reader[74].error, TTCMemberError)
+        assert reader[74].errorOffset == target_offset + 8
+        assert all(not member.ok for member in reader.inventory()[74:])
+
+        output = BytesIO()
+        reader.exportFont(73, output)
+
+    with TTFont(BytesIO(output.getvalue())) as font:
+        assert font["maxp"].numGlyphs == 3
+
+
+def test_strict_ttcollection_still_fails_on_bad_collection():
+    data = (TTX_DATA_DIR / "TestTTC.ttc").read_bytes()
+
+    with pytest.raises(TTLibError):
+        TTCollection(BytesIO(data[:260]), lazy=True)
 
 
 @pytest.mark.parametrize(
