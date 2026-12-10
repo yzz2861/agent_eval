@@ -15,6 +15,111 @@ from pydicom.tag import Tag, ItemTag, SequenceDelimiterTag
 
 
 # Functions for parsing encapsulated data
+
+
+def _parse_extended_offsets(
+    extended_offsets: tuple[list[int], list[int]] | tuple[bytes, bytes],
+    *,
+    endianness: str = "<",
+) -> tuple[list[int], list[int]]:
+    """Return the decoded offsets and lengths from an extended offset table."""
+    raw_offsets, raw_lengths = extended_offsets
+
+    if isinstance(raw_offsets, bytes):
+        if len(raw_offsets) % 8:
+            raise ValueError(
+                "The Extended Offset Table value length must be a multiple of 8"
+            )
+        nr_offsets = len(raw_offsets) // 8
+        offsets = list(unpack(f"{endianness}{nr_offsets}Q", raw_offsets))
+    else:
+        offsets = list(raw_offsets)
+
+    if isinstance(raw_lengths, bytes):
+        if len(raw_lengths) % 8:
+            raise ValueError(
+                "The Extended Offset Table Lengths value length must be a multiple of 8"
+            )
+        nr_lengths = len(raw_lengths) // 8
+        lengths = list(unpack(f"{endianness}{nr_lengths}Q", raw_lengths))
+    else:
+        lengths = list(raw_lengths)
+
+    if len(offsets) != len(lengths):
+        raise ValueError(
+            "The Extended Offset Table and Extended Offset Table Lengths must "
+            f"contain the same number of entries, found {len(offsets)} offsets "
+            f"and {len(lengths)} lengths"
+        )
+
+    return offsets, lengths
+
+
+def _read_extended_frame(
+    buffer: ReadableBuffer,
+    index: int,
+    offset: int,
+    length: int,
+    fragments_start: int,
+    endianness: str,
+    next_offset: int | None = None,
+) -> bytes:
+    """Read one frame using an extended offset table entry and validate it.
+
+    The frame's item header is checked against the extended offset table record
+    and the frame value is checked to be physically present in `buffer`.
+    """
+    item_start = fragments_start + offset
+    body_start = item_start + 8
+    body_end = body_start + length
+    frame_label = f"frame {index + 1} (frame index {index})"
+
+    buffer.seek(item_start, 0)
+    header = buffer.read(8)
+    if len(header) != 8:
+        raise ValueError(
+            f"Unable to read the item header for {frame_label}: expected byte "
+            f"range [{item_start}, {item_start + 8}), but only "
+            f"[{item_start}, {item_start + len(header)}) is available"
+        )
+
+    group, elem, item_length = unpack(f"{endianness}HHL", header)
+    tag = group << 16 | elem
+    if tag != 0xFFFEE000:
+        raise ValueError(
+            f"The Extended Offset Table entry for {frame_label} points to byte "
+            f"offset {item_start}, however the item tag at that offset is "
+            f"'{Tag(tag)}' instead of '(FFFE,E000)'"
+        )
+
+    if item_length != length:
+        raise ValueError(
+            f"The Extended Offset Table entry for {frame_label} has a length of "
+            f"{length} bytes, but the item header at byte offset {item_start} "
+            f"has a length of {item_length} bytes"
+        )
+
+    if next_offset is not None and next_offset < offset + 8 + length:
+        next_start = fragments_start + next_offset
+        raise ValueError(
+            f"The Extended Offset Table entry for {frame_label} has byte range "
+            f"[{item_start}, {body_end}), which overlaps the next entry at byte "
+            f"offset {next_start}"
+        )
+
+    buffer.seek(body_start, 0)
+    frame = buffer.read(length)
+    if len(frame) != length:
+        raise ValueError(
+            f"The frame body for {frame_label} is incomplete: expected byte range "
+            f"[{body_start}, {body_end}) ({length} bytes), but only "
+            f"[{body_start}, {body_start + len(frame)}) ({len(frame)} bytes) is "
+            "available"
+        )
+
+    return frame
+
+
 def parse_basic_offsets(
     buffer: bytes | bytearray | ReadableBuffer, *, endianness: str = "<"
 ) -> list[int]:
@@ -186,7 +291,19 @@ def generate_fragments(
                     "parsing the encapsulated pixel data fragments"
                 )
 
-            yield buffer.read(length)
+            item_offset = buffer.tell() - 8
+            body_start = buffer.tell()
+            fragment = buffer.read(length)
+            if len(fragment) != length:
+                raise ValueError(
+                    f"The fragment at byte offset {item_offset} is incomplete: "
+                    f"expected byte range [{body_start}, {body_start + length}) "
+                    f"({length} bytes), but only [{body_start}, "
+                    f"{body_start + len(fragment)}) ({len(fragment)} bytes) is "
+                    "available"
+                )
+
+            yield fragment
         elif tag == 0xFFFEE0DD:
             break
         else:
@@ -254,23 +371,23 @@ def generate_fragmented_frames(
         #   of every frame, as measured from the first byte of the item tag
         #   following the Basic Offset Table, which *should* be empty
         # Only 1 fragment per frame is allowed (Table C.7-11a)
-        if isinstance(extended_offsets[0], bytes):
-            nr_offsets = len(extended_offsets[0]) // 8
-            offsets = list(unpack(f"{endianness}{nr_offsets}Q", extended_offsets[0]))
-        else:
-            offsets = extended_offsets[0]
-
-        if isinstance(extended_offsets[1], bytes):
-            nr_offsets = len(extended_offsets[1]) // 8
-            lengths = list(unpack(f"{endianness}{nr_offsets}Q", extended_offsets[1]))
-        else:
-            lengths = extended_offsets[1]
+        offsets, lengths = _parse_extended_offsets(
+            extended_offsets, endianness=endianness
+        )
 
         fragments_start = buffer.tell()
-        for offset, length in zip(offsets, lengths):
-            # 8 for the item tag and item length, which we don't need
-            buffer.seek(fragments_start + offset + 8, 0)
-            yield (buffer.read(length),)
+        for index, (offset, length) in enumerate(zip(offsets, lengths)):
+            next_offset = offsets[index + 1] if index + 1 < len(offsets) else None
+            frame = _read_extended_frame(
+                buffer,
+                index,
+                offset,
+                length,
+                fragments_start,
+                endianness,
+                next_offset,
+            )
+            yield (frame,)
 
         return
 
@@ -445,7 +562,7 @@ def generate_frames(
         yield b"".join(fragments)
 
 
-def get_frame(
+def _get_frame_impl(
     buffer: bytes | bytearray | ReadableBuffer | BinaryIO,
     index: int,
     *,
@@ -511,17 +628,9 @@ def get_frame(
 
     # Prefer the extended offset table (if available)
     if extended_offsets:
-        if isinstance(extended_offsets[0], bytes):
-            nr_offsets = len(extended_offsets[0]) // 8
-            offsets = list(unpack(f"{endianness}{nr_offsets}Q", extended_offsets[0]))
-        else:
-            offsets = extended_offsets[0]
-
-        if isinstance(extended_offsets[1], bytes):
-            nr_offsets = len(extended_offsets[1]) // 8
-            lengths = list(unpack(f"{endianness}{nr_offsets}Q", extended_offsets[1]))
-        else:
-            lengths = extended_offsets[1]
+        offsets, lengths = _parse_extended_offsets(
+            extended_offsets, endianness=endianness
+        )
 
         if index >= len(offsets):
             raise ValueError(
@@ -529,10 +638,17 @@ def get_frame(
                 f"{index + 1} frames"
             )
 
-        # We have the length so skip past the item tag and item length
-        buffer.seek(offsets[index] + 8, 1)
-        frame = buffer.read(lengths[index])
-        buffer.seek(starting_position)
+        fragments_start = buffer.tell()
+        next_offset = offsets[index + 1] if index + 1 < len(offsets) else None
+        frame = _read_extended_frame(
+            buffer,
+            index,
+            offsets[index],
+            lengths[index],
+            fragments_start,
+            endianness,
+            next_offset,
+        )
         return frame
 
     # Fall back to the basic offset table (if available)
@@ -636,6 +752,75 @@ def get_frame(
         return frame
 
     raise ValueError(f"There is insufficient pixel data to contain {index + 1} frames")
+
+
+def get_frame(
+    buffer: bytes | bytearray | ReadableBuffer | BinaryIO,
+    index: int,
+    *,
+    extended_offsets: tuple[list[int], list[int]] | tuple[bytes, bytes] | None = None,
+    number_of_frames: int | None = None,
+    endianness: str = "<",
+) -> bytes:
+    """Return the specified frame at `index`.
+
+    .. versionadded:: 3.0
+
+    .. note::
+
+        When the Basic Offset Table is empty and the Extended Offset Table
+        isn't supplied then it's possible to return a frame at a higher `index`
+        than expected from the supplied `number_of_frames` value provided there
+        are sufficient excess fragments available.
+
+    Parameters
+    ----------
+    buffer : bytes | bytearray | readable buffer
+        A buffer containing the encapsulated frame data, positioned at the first
+        byte of the basic offset table. May be :class:`bytes`,
+        :class:`bytearray` or an object with ``read()``, ``tell()`` and
+        ``seek()`` methods. If the latter then the buffer will be reset to its
+        starting position whether or not the frame is successfully returned.
+    index : int
+        The index of the frame to be returned, starting at ``0`` for the first
+        frame.
+    number_of_frames : int, optional
+        Required for multi-frame data when the Basic Offset Table is empty,
+        the Extended Offset Table has not been supplied and there are
+        multiple frames. This should be the value of (0028,0008) *Number of
+        Frames* or the expected number of frames in the encapsulated data.
+    extended_offsets : tuple[list[int], list[int]] or tuple[bytes, bytes], optional
+        The (offsets, lengths) of the Extended Offset Table as taken from
+        (7FE0,0001) *Extended Offset Table* and (7FE0,0002) *Extended Offset
+        Table Lengths* as either the raw encoded values or a list of their
+        decoded equivalents.
+    endianness : str, optional
+        If ``"<"`` (default) then the encapsulated data uses little endian
+        encoding, otherwise if ``">"`` it uses big endian encoding.
+
+    Returns
+    -------
+    bytes
+        A single frame of encoded pixel data.
+
+    References
+    ----------
+    DICOM Standard Part 5, :dcm:`Annex A <part05/chapter_A.html>`
+    """
+    if isinstance(buffer, bytes | bytearray):
+        buffer = BytesIO(buffer)
+
+    starting_position = buffer.tell()
+    try:
+        return _get_frame_impl(
+            buffer,
+            index,
+            extended_offsets=extended_offsets,
+            number_of_frames=number_of_frames,
+            endianness=endianness,
+        )
+    finally:
+        buffer.seek(starting_position, 0)
 
 
 # Functions and classes for encapsulating data
