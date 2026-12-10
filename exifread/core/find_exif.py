@@ -1,13 +1,13 @@
 """Utilities to find the EXIF offset and endian."""
 
-import struct
 from typing import BinaryIO, Dict, Tuple
 
-from exifread.core.exceptions import ExifNotFound, InvalidExif
+from exifread.core.exceptions import ExifNotFound
 from exifread.core.heic import HEICExifFinder, find_heic_tiff
 from exifread.core.jpeg import find_jpeg_exif
 from exifread.core.jxl import JXLExifFinder
 from exifread.core.utils import ord_
+from exifread.core.webp import find_webp_exif
 from exifread.exif_log import get_logger
 
 logger = get_logger()
@@ -33,27 +33,6 @@ def find_tiff_exif(fh: BinaryIO) -> Tuple[int, bytes]:
     fh.read(1)
     offset = 0
     return offset, endian
-
-
-def find_webp_exif(fh: BinaryIO) -> Tuple[int, bytes]:
-    logger.debug("WebP format recognized in data[0:4], data[8:12]")
-    # file specification: https://developers.google.com/speed/webp/docs/riff_container
-    data = fh.read(5)
-    if data[0:4] == b"VP8X" and data[4] & 8:
-        # https://developers.google.com/speed/webp/docs/riff_container#extended_file_format
-        fh.seek(13, 1)
-        while True:
-            data = fh.read(8)  # Chunk FourCC (32 bits) and Chunk Size (32 bits)
-            if len(data) != 8:
-                raise InvalidExif("Invalid webp file chunk header.")
-            if data[0:4] == b"EXIF":
-                fh.seek(6, 1)
-                offset = fh.tell()
-                endian = fh.read(1)
-                return offset, endian
-            size = struct.unpack("<L", data[4:8])[0]
-            fh.seek(size, 1)
-    raise ExifNotFound("Webp file does not have exif data.")
 
 
 def find_png_exif(fh: BinaryIO, data: bytes) -> Tuple[int, bytes]:
