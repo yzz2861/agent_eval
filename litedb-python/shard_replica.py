@@ -125,14 +125,31 @@ class ShardReplica:
         if index is None:
             return {"ok": False, "error": "not_leader"}
         ok = self.raft.wait_commit(index, timeout=timeout)
-        return {"ok": True} if ok else {"ok": False, "error": "timeout"}
+        if not ok:
+            return {"ok": False, "error": "timeout"}
+        status = self.store.txn_status(txn_id)
+        if status.get("state") == "committed":
+            return {"ok": True, "state": "committed", "txn_id": txn_id,
+                    "commit_ts": status.get("commit_ts"),
+                    "items": status.get("item_count", 0)}
+        return {"ok": False, "error": status.get("state", "commit_failed"), "status": status}
 
     def abort_prepared(self, txn_id: str, timeout: float = 3.0) -> dict:
         index = self.raft.propose({"op": "abort", "txn_id": txn_id})
         if index is None:
             return {"ok": False, "error": "not_leader"}
         ok = self.raft.wait_commit(index, timeout=timeout)
-        return {"ok": True} if ok else {"ok": False, "error": "timeout"}
+        if not ok:
+            return {"ok": False, "error": "timeout"}
+        status = self.store.txn_status(txn_id)
+        if status.get("state") == "aborted":
+            return {"ok": True, "state": "aborted", "txn_id": txn_id}
+        if status.get("state") == "committed":
+            return {"ok": False, "error": "committed", "state": "committed", "txn_id": txn_id}
+        return {"ok": False, "error": status.get("state", "abort_failed"), "status": status}
+
+    def txn_status(self, txn_id: str) -> dict:
+        return self.store.txn_status(txn_id)
 
     # ---- reads ------------------------------------------------------------
 

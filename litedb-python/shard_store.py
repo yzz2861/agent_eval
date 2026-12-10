@@ -31,13 +31,19 @@ from storage_engine import WriteOp
 _INTENT_PREFIX = "\x00__intent__\x00"
 
 
+class TransactionIdentityConflict(Exception):
+    """A txn id was reused for a different prepare record after its identity was fixed."""
+
+
 class ShardStore:
     def __init__(self, data_dir: str):
         self.engine = LSMEngine(data_dir)
         self._lock = threading.Lock()
+        self._txn_locks: dict[str, threading.Lock] = {}
         # txn_id -> (commit_ts, writes_list) for prepared-but-not-resolved 2PC intents, rebuilt from
         # the replicated intent keys on restart (so a recovered replica knows what's locked).
         self._intents: dict[str, tuple[int, list]] = {}
+        self._terminal_status: dict[str, dict] = {}
         self._recover_intents()
         self._last_ts = self._recover_max_ts()
 
@@ -45,10 +51,18 @@ class ShardStore:
     def _intent_key(txn_id: str) -> str:
         return _INTENT_PREFIX + txn_id
 
+    @staticmethod
+    def _resolved_key(txn_id: str) -> str:
+        return _INTENT_PREFIX + "resolved/" + txn_id
+
     def _recover_intents(self) -> None:
         for k, v in self.engine.scan(_INTENT_PREFIX, _INTENT_PREFIX + _HI_CHAR):
             rec = json.loads(v)
-            self._intents[k[len(_INTENT_PREFIX):]] = (rec["commit_ts"], rec["writes"])
+            txn_id = k[len(_INTENT_PREFIX):]
+            if rec.get("state") in ("committed", "aborted"):
+                self._terminal_status[rec["txn_id"]] = rec
+            else:
+                self._intents[txn_id] = (rec["commit_ts"], rec["writes"])
 
     def _recover_max_ts(self) -> int:
         mx = 0
@@ -59,6 +73,21 @@ class ShardStore:
             if ts > mx:
                 mx = ts
         return mx
+
+    def _txn_lock(self, txn_id: str) -> threading.Lock:
+        with self._lock:
+            lock = self._txn_locks.get(txn_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._txn_locks[txn_id] = lock
+            return lock
+
+    def _load_intent(self, txn_id: str) -> tuple[int, list] | None:
+        raw = self.engine.get(self._intent_key(txn_id))
+        if raw is None:
+            return None
+        record = json.loads(raw)
+        return record["commit_ts"], record["writes"]
 
     # ---- apply (runs on every replica, in Raft log order) ------------------
 
@@ -74,31 +103,14 @@ class ShardStore:
             return  # control entries (election no-op, membership change): not data
         if op == "prepare":
             txn_id, commit_ts, writes = command["txn_id"], command["commit_ts"], command["writes"]
-            self.engine.set(self._intent_key(txn_id),
-                            json.dumps({"commit_ts": commit_ts, "writes": writes}))
-            with self._lock:
-                self._intents[txn_id] = (commit_ts, writes)
+            self._prepare_intent(txn_id, commit_ts, writes)
             return
         if op == "commit":
             txn_id = command["txn_id"]
-            with self._lock:
-                staged = self._intents.pop(txn_id, None)
-            if staged is None:
-                self.engine.delete(self._intent_key(txn_id))  # idempotent
-                return
-            commit_ts, writes = staged
-            ops = [WriteOp.put(_version_key(k, commit_ts), TOMBSTONE if v is None else v)
-                   for k, v in writes]
-            ops.append(WriteOp.delete(self._intent_key(txn_id)))
-            self.engine.write_batch(ops)
-            with self._lock:
-                if commit_ts > self._last_ts:
-                    self._last_ts = commit_ts
+            self._commit_prepared(txn_id)
             return
         if op == "abort":
-            with self._lock:
-                self._intents.pop(command["txn_id"], None)
-            self.engine.delete(self._intent_key(command["txn_id"]))
+            self._abort_prepared(command["txn_id"])
             return
 
         ts = command["ts"]
@@ -109,6 +121,117 @@ class ShardStore:
         with self._lock:
             if ts > self._last_ts:
                 self._last_ts = ts
+
+    def _commit_prepared(self, txn_id: str) -> None:
+        with self._txn_lock(txn_id):
+            with self._lock:
+                staged = self._intents.get(txn_id)
+                if txn_id in self._terminal_status:
+                    return
+            if staged is None:
+                staged = self._load_intent(txn_id)
+                if staged is None:
+                    self.engine.delete(self._intent_key(txn_id))  # duplicate after resolution
+                    return
+                with self._lock:
+                    self._intents[txn_id] = staged
+
+            commit_ts, writes = staged
+            ops = [WriteOp.put(_version_key(key, commit_ts), TOMBSTONE if value is None else value)
+                   for key, value in writes]
+            ops.append(WriteOp.delete(self._intent_key(txn_id)))
+            terminal_record = {
+                "txn_id": txn_id,
+                "state": "committed",
+                "commit_ts": commit_ts,
+                "item_count": len(writes),
+                "writes": writes,
+                "keys": [key for key, _value in writes],
+            }
+            ops.append(WriteOp.put(self._resolved_key(txn_id), json.dumps(terminal_record)))
+            self.engine.write_batch(ops)
+
+            with self._lock:
+                self._intents.pop(txn_id, None)
+                self._terminal_status[txn_id] = terminal_record
+                if commit_ts > self._last_ts:
+                    self._last_ts = commit_ts
+
+    def _abort_prepared(self, txn_id: str) -> None:
+        with self._txn_lock(txn_id):
+            with self._lock:
+                terminal = self._terminal_status.get(txn_id)
+                staged = self._intents.get(txn_id)
+            if terminal is not None and terminal.get("state") == "committed":
+                return
+            item_count = len(staged[1]) if staged is not None else 0
+            terminal_record = {"txn_id": txn_id, "state": "aborted", "item_count": item_count}
+            ops = [
+                WriteOp.delete(self._intent_key(txn_id)),
+                WriteOp.put(self._resolved_key(txn_id), json.dumps(terminal_record)),
+            ]
+            self.engine.write_batch(ops)
+            with self._lock:
+                self._intents.pop(txn_id, None)
+                self._terminal_status[txn_id] = terminal_record
+
+    def _prepare_intent(self, txn_id: str, commit_ts: int, writes: list) -> None:
+        with self._txn_lock(txn_id):
+            with self._lock:
+                terminal = self._terminal_status.get(txn_id)
+                existing = self._intents.get(txn_id)
+            if existing is not None:
+                if existing == (commit_ts, writes):
+                    return
+                raise TransactionIdentityConflict(
+                    f"txn {txn_id!r} was already prepared with different writes/commit_ts")
+
+            if terminal is not None:
+                if terminal.get("commit_ts") == commit_ts and terminal.get("writes") == writes:
+                    return
+                raise TransactionIdentityConflict(
+                    f"txn {txn_id!r} reached a terminal state with a different prepare record")
+
+            record = {"commit_ts": commit_ts, "writes": writes}
+            self.engine.set(self._intent_key(txn_id), json.dumps(record))
+            with self._lock:
+                self._intents[txn_id] = (commit_ts, writes)
+
+    def batch_confirmations(self, writes: list[tuple[str, object]], commit_ts: int) -> dict:
+        missing = []
+        confirmed_count = 0
+        for key, expected in writes:
+            actual = self.read(key, commit_ts)
+            confirmed = actual is None if expected is None else actual == expected
+            if confirmed:
+                confirmed_count += 1
+            else:
+                missing.append(key)
+        return {
+            "confirmed": not missing,
+            "confirmed_count": confirmed_count,
+            "item_count": len(writes),
+            "missing": missing,
+        }
+
+    def txn_status(self, txn_id: str) -> dict:
+        with self._lock:
+            staged = self._intents.get(txn_id)
+            terminal = self._terminal_status.get(txn_id)
+        if staged is None:
+            staged = self._load_intent(txn_id)
+        if terminal is not None:
+            return dict(terminal)
+        if staged is None:
+            return {"txn_id": txn_id, "state": "unknown", "item_count": 0}
+        commit_ts, writes = staged
+        return {
+            "txn_id": txn_id,
+            "state": "prepared",
+            "commit_ts": commit_ts,
+            "item_count": len(writes),
+            "keys": [key for key, _value in writes],
+        }
 
     def snapshot_ts(self) -> int:
         with self._lock:

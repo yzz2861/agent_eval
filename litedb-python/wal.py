@@ -117,6 +117,26 @@ class WriteAheadLog:
         self._file.flush()
         os.fsync(self._file.fileno())  # force to disk — this is the durability guarantee
 
+    def append_many(self, records: list[tuple[str, str, str | None]]) -> list[WALEntry]:
+        """Append independently checksummed frames for one batch with a single fsync."""
+        with self._lock:
+            entries: list[WALEntry] = []
+            frames: list[bytes] = []
+            for operation, key, value in records:
+                entry = WALEntry(self._sequence, operation, key, value)
+                self._sequence += 1
+                entries.append(entry)
+
+                payload = json.dumps(entry.to_dict()).encode("utf-8")
+                frames.append(struct.pack(">I", len(payload)))
+                frames.append(payload)
+                frames.append(struct.pack(">I", zlib.crc32(payload) & 0xFFFFFFFF))
+
+            self._file.write(b"".join(frames))
+            self._file.flush()
+            os.fsync(self._file.fileno())
+            return entries
+
     # ------------------------------------------------------------------ #
     #  Read / Recovery path                                               #
     # ------------------------------------------------------------------ #

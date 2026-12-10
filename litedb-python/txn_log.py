@@ -30,6 +30,13 @@ class TxnLog:
     def _path(self, txn_id: str) -> str:
         return os.path.join(self.dir, txn_id + ".json")
 
+    def read(self, txn_id: str) -> dict | None:
+        path = self._path(txn_id)
+        if not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return json.load(f)
+
     def write(self, txn_id: str, record: dict) -> None:
         path = self._path(txn_id)
         tmp = path + ".tmp"

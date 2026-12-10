@@ -143,13 +143,14 @@ class LSMEngine(StorageEngine):
         markers, then applied to the MemTable and value index. On recovery the batch is
         replayed only if its COMMIT is present (a crash mid-batch leaves no partial state)."""
         with self._lock:
-            self._wal.append("BEGIN", "")
+            wal_records: list[tuple[str, str, str | None]] = [("BEGIN", "", None)]
             for op in ops:
                 if op.is_delete:
-                    self._wal.append("DELETE", op.key)
+                    wal_records.append(("DELETE", op.key, None))
                 else:
-                    self._wal.append("SET", op.key, op.value)
-            self._wal.append("COMMIT", "")
+                    wal_records.append(("SET", op.key, op.value))
+            wal_records.append(("COMMIT", "", None))
+            self._wal.append_many(wal_records)
             for op in ops:
                 old = self.get(op.key)
                 if op.is_delete:

@@ -21,6 +21,7 @@ import shutil
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
 import _loader  # noqa: F401  (puts this dir on sys.path)
@@ -58,6 +59,8 @@ class NodeServer:
         self.data_dir = node_data_dir(node_id)
         self.txnlog = TxnLog(self.data_dir)
         self._running = False
+        self._recovery_inflight: set[str] = set()
+        self._recovery_lock = threading.Lock()
         # fencing: a rejoining node may resurrect stale replicas of shards it's no longer a voter of.
         # Pre-vote keeps them harmless; the fence loop then drops + wipes them. `_orphan_since`
         # debounces so we don't fence during a transient (e.g. a shard mid-add).
@@ -111,6 +114,8 @@ class NodeServer:
                                        p.get("coordinator"))),
             "shard_commit": lambda p: self._with_shard(p, lambda r: r.commit_prepared(p["txn_id"])),
             "shard_abort": lambda p: self._with_shard(p, lambda r: r.abort_prepared(p["txn_id"])),
+            "shard_txn_status": lambda p: self._with_shard(p, lambda r: r.txn_status(p["txn_id"])),
+            "txn_recover": self._on_txn_recover,
             # cluster membership / rebalancing (driven by the controller)
             "host_shard": self._on_host_shard,
             "drop_shard": self._on_drop_shard,
@@ -277,12 +282,31 @@ class NodeServer:
                 if time.time() - rec.get("ts", 0) > PREPARE_TIMEOUT:
                     self.events.emit("txn", f"RECOVERY: txn {rec['txn_id']} stuck 'preparing' past "
                                             f"timeout → deciding ABORT")
-                    self._drive_txn(self._txn_write(rec["txn_id"], "aborted",
-                                                    rec["participants"], rec["commit_ts"]))
-            else:  # committing | aborted — re-drive until every participant has acked
-                self.events.emit("txn", f"RECOVERY: re-driving {status} txn {rec['txn_id']} "
-                                        f"(a participant had not acked)")
-                self._drive_txn(rec)
+                    rec = self._txn_write(rec["txn_id"], "aborted",
+                                         rec["participants"], rec["commit_ts"])
+                else:
+                    continue
+            self._start_recovery(rec)
+
+    def _start_recovery(self, rec: dict) -> None:
+        txn_id = rec["txn_id"]
+        with self._recovery_lock:
+            if txn_id in self._recovery_inflight:
+                return
+            self._recovery_inflight.add(txn_id)
+        threading.Thread(target=self._run_recovery_record, args=(rec,), daemon=True,
+                         name=f"txn-recovery-{txn_id}").start()
+
+    def _run_recovery_record(self, rec: dict) -> None:
+        try:
+            self.events.emit("txn", f"RECOVERY: re-driving {rec['status']} txn {rec['txn_id']} "
+                                    f"(a participant had not acked)")
+            self._drive_txn(rec)
+        except Exception as e:
+            self.events.emit("txn", f"sweep recovery error for {rec.get('txn_id')}: {e}")
+        finally:
+            with self._recovery_lock:
+                self._recovery_inflight.discard(rec["txn_id"])
 
     def stop(self) -> None:
         self.gossip.stop()
@@ -463,11 +487,12 @@ class NodeServer:
                                 f"recorded the COMMIT decision (fsync) → phase 2: COMMIT on every "
                                 f"participant (each via its own Raft group)")
         rec = self._txn_write(txn_id, "committing", participants, commit_ts)
-        if self._drive_txn(rec):
+        recovery = self._drive_txn_details(rec, attempts=2)
+        if recovery["resolved"]:
             return {"ok": True, "commit_ts": commit_ts, "txn_id": txn_id, "shards": list(groups)}
         # a participant was unreachable; it's durably committing and the sweep will finish it
         return {"ok": True, "commit_ts": commit_ts, "txn_id": txn_id, "shards": list(groups),
-                "pending_recovery": True}
+                "pending_recovery": True, "recovery_elapsed_ms": recovery["elapsed_ms"]}
 
     def _txn_write(self, txn_id: str, status: str, participants: list, commit_ts: int) -> dict:
         rec = {"txn_id": txn_id, "status": status, "participants": participants,
@@ -476,20 +501,76 @@ class NodeServer:
         return rec
 
     def _drive_txn(self, rec: dict) -> bool:
-        """Send the decision (commit/abort) to every participant; remove the record once all ack.
-        Idempotent: re-sending to an already-resolved participant is a no-op. Returns True if fully
-        resolved."""
+        return self._drive_txn_details(rec)["resolved"]
+
+    def _drive_txn_details(self, rec: dict, *, attempts: int = 1) -> dict:
+        """Send the decision to participants concurrently and collect per-shard acknowledgments.
+        Re-sending an already-resolved intent is idempotent; the durable record is removed only after
+        every participant acknowledges."""
         method = "shard_commit" if rec["status"] == "committing" else "shard_abort"
-        all_ok = True
-        for recorded_leader, shard in rec["participants"]:
-            # Re-resolve the CURRENT leader: leadership may have moved since prepare. The intent is
-            # replicated, so the new leader has it and can apply the commit/abort.
-            leader = self._leader_of(shard, retries=1) or recorded_leader
-            if not self._call(leader, method, {"shard": shard, "txn_id": rec["txn_id"]}).get("ok"):
-                all_ok = False
-        if all_ok:
-            self.txnlog.remove(rec["txn_id"])
-        return all_ok
+        txn_id = rec["txn_id"]
+        pending = list(rec["participants"])
+        acks: dict[str, dict] = {}
+        started = time.perf_counter()
+
+        for attempt in range(max(1, attempts)):
+            if not pending:
+                break
+            outcomes = self._drive_participants(method, txn_id, pending)
+            pending = []
+            for recorded_leader, shard, result in outcomes:
+                acks[shard] = result
+                if not result.get("ok"):
+                    pending.append([recorded_leader, shard])
+            if pending and attempt + 1 < attempts:
+                time.sleep(min(0.01 * (attempt + 1), 0.05))
+
+        resolved = not pending
+        if resolved:
+            self.txnlog.remove(txn_id)
+        return {"ok": resolved, "resolved": resolved, "txn_id": txn_id,
+                "status": rec["status"], "acks": acks,
+                "elapsed_ms": (time.perf_counter() - started) * 1_000}
+
+    def _drive_participants(self, method: str, txn_id: str,
+                            participants: list[list[str]]) -> list[tuple[str, str, dict]]:
+        if len(participants) == 1:
+            recorded_leader, shard = participants[0]
+            return [(recorded_leader, shard,
+                     self._drive_one_participant(method, txn_id, recorded_leader, shard))]
+
+        outcomes: list[tuple[str, str, dict]] = []
+        with ThreadPoolExecutor(max_workers=len(participants),
+                                thread_name_prefix="2pc-drive") as executor:
+            futures = {
+                executor.submit(self._drive_one_participant, method, txn_id,
+                                recorded_leader, shard): (recorded_leader, shard)
+                for recorded_leader, shard in participants
+            }
+            for future in as_completed(futures):
+                recorded_leader, shard = futures[future]
+                outcomes.append((recorded_leader, shard, future.result()))
+        return outcomes
+
+    def _drive_one_participant(self, method: str, txn_id: str,
+                                recorded_leader: str, shard: str) -> dict:
+        # Re-resolve the CURRENT leader: leadership may have moved since prepare. The intent is
+        # replicated, so the new leader has it and can apply the commit/abort.
+        leader = self._leader_of(shard, retries=1) or recorded_leader
+        try:
+            return self._call(leader, method, {"shard": shard, "txn_id": txn_id})
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    def recover_txn_now(self, txn_id: str, immediate_retries: int = 0) -> dict:
+        rec = self.txnlog.read(txn_id)
+        if rec is None:
+            return {"ok": False, "resolved": False, "txn_id": txn_id,
+                    "error": "txn_record_missing"}
+        return self._drive_txn_details(rec, attempts=immediate_retries + 1)
+
+    def _on_txn_recover(self, payload: dict) -> dict:
+        return self.recover_txn_now(payload["txn_id"], int(payload.get("immediate_retries", 0)))
 
     # ------------------------------------------------------------------ #
     #  Status (dashboard)                                                  #
