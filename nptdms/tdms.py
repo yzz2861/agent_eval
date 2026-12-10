@@ -11,13 +11,15 @@ from nptdms.utils import Timer, cached_property
 from nptdms.log import log_manager
 from nptdms.common import ObjectPath
 from nptdms.reader import TdmsReader
-from nptdms.channel_data import get_data_receiver, slice_raw_data
+from nptdms.channel_data import RawDataSlice, get_data_receiver, slice_raw_data
 from nptdms.export import hdf_export, pandas_export
 from nptdms.base_segment import RawChannelDataChunk
 from nptdms.timestamp import TdmsTimestamp, TimestampArray
 
 
 log = log_manager.get_logger(__name__)
+
+_SPARSE_SLICE_MAX_INDICES = 256
 
 
 class TdmsFile(object):
@@ -858,12 +860,41 @@ class TdmsChannel(object):
             stop = -1
 
         # Read data and handle step size
+        sparse_data = self._read_sparse_slice_indices(start, stop, step)
+        if sparse_data is not None:
+            return sparse_data
+
         if step > 0:
             read_data = self.read_data(start, stop - start)
             return read_data[::step] if step > 1 else read_data
         else:
             read_data = self.read_data(stop + 1, start - stop)
             return read_data[::step]
+
+    def _read_sparse_slice_indices(self, start, stop, step):
+        if abs(step) < 2:
+            return None
+
+        reader = self._reader
+        if reader._file is None or reader._segments is None:
+            return None
+        if self.data_type is None or self.data_type.nptype is None or self.data_type.size is None:
+            return None
+
+        try:
+            index_count = len(range(start, stop, step))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if index_count == 0 or index_count > _SPARSE_SLICE_MAX_INDICES:
+            return None
+
+        indices = np.arange(start, stop, step, dtype=np.int64)
+        try:
+            raw_data = reader.read_channel_indices(self.path, indices)
+        except (IndexError, ValueError, EOFError, OSError):
+            return None
+
+        return self._scale_data(RawDataSlice(raw_data, {}))
 
     def _read_at_index(self, index):
         orig_index = index

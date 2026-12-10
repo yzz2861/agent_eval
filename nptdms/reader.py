@@ -265,6 +265,76 @@ class TdmsReader(object):
         chunk_offset = segment_start_index + chunk_index * chunk_size
         return chunk_data, chunk_offset
 
+    def read_channel_indices(self, channel_path, indices):
+        """ Read selected logical samples using one small read per sample.
+
+        This path supports fixed-width numeric channels and is intended for
+        sparse strided slices where reading the full span would retain much
+        more data than the requested samples.
+        """
+        self._ensure_open()
+        if self._segments is None:
+            raise RuntimeError("Cannot read data unless metadata has first been read")
+        if self._file is None:
+            raise RuntimeError("Data cannot be read from index file only")
+
+        try:
+            (first_segment, segment_offsets) = self._segment_channel_offsets[channel_path]
+        except KeyError:
+            with Timer(log, "Build data index for channel"):
+                self._build_index(channel_path)
+            (first_segment, segment_offsets) = self._segment_channel_offsets[channel_path]
+
+        object_metadata = self.object_metadata[channel_path]
+        data_type = object_metadata.data_type
+        if data_type is None or data_type.nptype is None or data_type.size is None:
+            raise ValueError("Sparse index reads require a fixed-width numeric channel")
+
+        requested_indices = np.asarray(indices, dtype=np.int64)
+        if requested_indices.ndim != 1:
+            raise ValueError("indices must be one-dimensional")
+        if np.any(requested_indices < 0) or np.any(
+                requested_indices >= object_metadata.num_values):
+            raise IndexError("Requested channel index is outside the available channel data")
+
+        values = np.empty(requested_indices.shape, dtype=data_type.nptype)
+        segment_indexes = first_segment + np.searchsorted(
+            segment_offsets, requested_indices, side='right')
+        verified_segments = set()
+
+        for output_position, (logical_index, segment_index) in enumerate(
+                zip(requested_indices, segment_indexes)):
+            segment_index = int(segment_index)
+            segment = self._segments[segment_index]
+            if segment_index not in verified_segments:
+                self._verify_segment_start(segment)
+                verified_segments.add(segment_index)
+
+            segment_object = segment.get_segment_object(channel_path)
+            if segment_object is None or not segment_object.has_data:
+                raise ValueError("Channel %s has no data in segment %d" % (
+                    channel_path, segment_index))
+
+            segment_start_index = (
+                0 if segment_index == first_segment
+                else int(segment_offsets[segment_index - first_segment - 1]))
+            local_index = int(logical_index) - segment_start_index
+            byte_offset, value_size, endianness = channel_sample_byte_offset(
+                segment, segment_object, local_index)
+
+            self._file.seek(byte_offset)
+            payload = self._file.read(value_size)
+            if len(payload) != value_size:
+                raise EOFError(
+                    "Channel %s sample %d is truncated: expected %d bytes at file offset %d" % (
+                        channel_path, int(logical_index), value_size, byte_offset))
+
+            sample_dtype = data_type.nptype.newbyteorder(endianness)
+            decoded_sample = np.frombuffer(payload, dtype=sample_dtype, count=1)
+            values[output_position] = decoded_sample[0]
+
+        return values
+
     def is_index_file_only(self):
         """ Convenience function to access if the supplied file is an index file and no data file is available
 
@@ -555,6 +625,53 @@ def _trim_channel_chunk(chunk, skip=0, trim=0):
             scale_id: d[skip:len(d) - trim]
             for (scale_id, d) in chunk.scaler_data.items()}
     return RawChannelDataChunk(data, scaler_data)
+
+
+def channel_sample_byte_offset(segment, segment_object, local_index):
+    """ Return the physical offset and size of one sample in a standard segment. """
+    endianness = '>' if (segment.toc_mask & toc_properties['kTocBigEndian']) else '<'
+    chunk_values = int(segment_object.number_values)
+    chunk_index, index_in_chunk = _chunk_position_and_offset(
+        segment, segment_object, local_index, chunk_values)
+    chunk_start = int(segment.data_position) + chunk_index * int(segment._get_chunk_size())
+
+    if segment._have_interleaved_data():
+        data_objects = segment._get_data_objects()
+        row_width = sum(int(obj.data_type.size) for obj in data_objects)
+        column_offset = 0
+        for obj in data_objects:
+            if obj is segment_object:
+                break
+            column_offset += int(obj.data_type.size)
+        byte_offset = chunk_start + index_in_chunk * row_width + column_offset
+    else:
+        byte_offset = chunk_start
+        for obj in segment._get_data_objects():
+            if obj is segment_object:
+                byte_offset += index_in_chunk * int(obj.data_type.size)
+                break
+            byte_offset += int(obj.data_type.size) * _chunk_value_count(segment, obj, chunk_index)
+
+    return byte_offset, int(segment_object.data_type.size), endianness
+
+
+def _chunk_position_and_offset(segment, segment_object, local_index, chunk_values):
+    override = segment.final_chunk_lengths_override
+    last_chunk_index = segment.num_chunks - 1
+    if isinstance(override, dict) and last_chunk_index >= 0:
+        final_count = int(override.get(segment_object.path, chunk_values))
+        full_chunk_count = max(0, segment.num_chunks - 1)
+        full_values = full_chunk_count * chunk_values
+        if local_index >= full_values:
+            return last_chunk_index, local_index - full_values
+    return divmod(int(local_index), chunk_values)
+
+
+def _chunk_value_count(segment, obj, chunk_index):
+    override = segment.final_chunk_lengths_override
+    if isinstance(override, dict) and chunk_index == segment.num_chunks - 1:
+        return int(override.get(obj.path, 0))
+    return int(obj.number_values)
 
 
 def _deduplicate_array(xs, candidates):
