@@ -255,12 +255,12 @@ class RegistryHive(object):
 		"""Recover a primary file using a single transaction log file or two transaction log files.
 		When 'file_object_log2' is None, a single transaction log file is used.
 		Transaction log files should be in the new format.
-		This method return a list of transaction log files (file objects) applied.
+		This method returns a RecoveryResult: a list of transaction log files (file objects) applied,
+		with 'entries_applied' set to the number of complete log commits actually applied.
 		"""
 
 		if file_object_log2 is None:
-			self.registry_file.apply_new_log_file(file_object_log_or_log1, self.log_entry_callback)
-			return [file_object_log_or_log1]
+			return self.registry_file.apply_new_log_file(file_object_log_or_log1, self.log_entry_callback)
 		else:
 			return self.registry_file.apply_new_log_files(file_object_log_or_log1, file_object_log2, self.log_entry_callback)
 
@@ -302,8 +302,8 @@ class RegistryHive(object):
 			# This is the single-logging scheme.
 			log_new = try_log(log, RegistryFile.NewLogFile)
 			if log_new is not None:
-				self.recover_new(log)
-				return AutoRecoveryResult(recovered = True, is_new_log = True, file_objects = [log])
+				recovery_result = self.recover_new(log)
+				return AutoRecoveryResult(recovered = recovery_result.entries_applied > 0, is_new_log = True, file_objects = recovery_result)
 
 			log_old = try_log(log, RegistryFile.OldLogFile)
 			if log_old is not None:
@@ -323,20 +323,20 @@ class RegistryHive(object):
 		# We prefer the new format and the dual-logging scheme.
 		if log1_new is not None and log2_new is not None:
 			logs_applied = self.recover_new(log1, log2)
-			return AutoRecoveryResult(recovered = True, is_new_log = True, file_objects = logs_applied)
+			return AutoRecoveryResult(recovered = logs_applied.entries_applied > 0, is_new_log = True, file_objects = logs_applied)
 
 		if log1_new is not None:
-			self.recover_new(log1)
-			return AutoRecoveryResult(recovered = True, is_new_log = True, file_objects = [log1])
+			recovery_result = self.recover_new(log1)
+			return AutoRecoveryResult(recovered = recovery_result.entries_applied > 0, is_new_log = True, file_objects = recovery_result)
 
 		if log2_new is not None:
-			self.recover_new(log2)
-			return AutoRecoveryResult(recovered = True, is_new_log = True, file_objects = [log2])
+			recovery_result = self.recover_new(log2)
+			return AutoRecoveryResult(recovered = recovery_result.entries_applied > 0, is_new_log = True, file_objects = recovery_result)
 
 		# Now, try the single-logging scheme for the new format.
 		if use_log and log_new is not None:
-			self.recover_new(log)
-			return AutoRecoveryResult(recovered = True, is_new_log = True, file_objects = [log])
+			recovery_result = self.recover_new(log)
+			return AutoRecoveryResult(recovered = recovery_result.entries_applied > 0, is_new_log = True, file_objects = recovery_result)
 
 		# Now, switch to the old format (we still prefer the dual-logging scheme).
 		if log1_old is not None and log2_old is not None:

@@ -43,6 +43,19 @@ CELL_SIZE_MAX_NAIVE = 10 * 1024 * 1024
 DirtyPageMeta = namedtuple('DirtyPageMeta', [ 'relative_offset_primary', 'relative_offset_log' ])
 DirtyPageReference = namedtuple('DirtyPageReference', [ 'relative_offset_primary', 'size' ])
 
+class RecoveryResult(list):
+	"""A list of applied log file objects with the number of complete commits applied."""
+
+	def __init__(self, iterable = (), entries_applied = 0, truncated = False):
+		super(RecoveryResult, self).__init__(iterable)
+		self.entries_applied = entries_applied
+		self.truncated = truncated
+
+	@property
+	def recovered(self):
+		return self.entries_applied > 0
+
+
 def Marvin32(Buffer, Seed = MARVIN32_SEED):
 	"""Calculate and return the Marvin32 hash (64 bits) of Buffer."""
 
@@ -918,6 +931,7 @@ class NewLogFile(object):
 			raise FileSizeException('Invalid file size: {}'.format(self.file_size))
 
 		self.remnant_data_start = None
+		self.log_scan_truncated = False
 
 	def log_entries(self):
 		"""This method yields LogEntry objects."""
@@ -925,16 +939,33 @@ class NewLogFile(object):
 		current_sequence_number = self.baseblock.get_primary_sequence_number()
 
 		curr_pos = BASE_BLOCK_LENGTH_LOG
+		self.remnant_data_start = curr_pos
+		self.log_scan_truncated = False
 		while curr_pos < self.file_size:
 			try:
+				self.file_object.seek(curr_pos)
+				header = self.file_object.read(40)
+				if len(header) < 40:
+					self.log_scan_truncated = True
+					break
+
+				entry_size = unpack('<L', header[4 : 8])[0]
+				if header[ : 4] == b'HvLE' and (entry_size < 512 or entry_size % 512 != 0 or curr_pos + entry_size > self.file_size):
+					# The header is present, but the declared commit does not fit in the remaining file.
+					self.log_scan_truncated = True
+					break
+
 				curr_logentry = LogEntry(self.file_object, curr_pos, current_sequence_number)
-			except (LogEntryException, ReadException):
+			except (LogEntryException, ReadException, OSError) as exception:
+				if isinstance(exception, (ReadException, OSError)):
+					self.log_scan_truncated = True
 				break # We could read garbage at the end of the file, this is normal.
 
 			yield curr_logentry
 
 			curr_pos += curr_logentry.get_size()
 			current_sequence_number = c_uint32(current_sequence_number + 1).value # Handle a possible overflow.
+			self.remnant_data_start = curr_pos
 
 		self.remnant_data_start = curr_pos
 
@@ -1104,6 +1135,7 @@ class PrimaryFile(object):
 		self.old_log_file = None
 		self.new_log_file = None
 		self.log_apply_count = 0
+		self.log_entry_apply_count = 0
 		self.last_sequence_number = None
 
 		self.baseblock = BaseBlock(self.file_object)
@@ -1310,9 +1342,24 @@ class PrimaryFile(object):
 		self.log_apply_count += 1
 		self.build_cell_maps()
 
+	def _apply_new_log_entry(self, log_entry, callback = None):
+		"""Apply one complete new-format log entry and call the callback after its pages are written."""
+
+		self.last_sequence_number = log_entry.get_sequence_number()
+		self.baseblock.effective_flags = LogEntryFlagsToBaseBlockFlags(log_entry.get_flags(), self.baseblock.effective_flags)
+		self.baseblock.effective_hbins_data_size = log_entry.get_hbins_data_size()
+
+		for dirty_page in log_entry.dirty_pages(): # Apply dirty pages.
+			self.file.write_binary(dirty_page.primary_file_offset, dirty_page.get_bytes())
+
+		if callback is not None:
+			self.build_cell_maps()
+			callback()
+
 	def apply_new_log_file(self, log_file_object, callback = None):
 		"""Apply a single transaction log file (new format) to a primary file.
 		After a log entry has been applied, call an optional callback function.
+		Return a RecoveryResult containing the log object and the number of complete entries applied.
 		"""
 
 		if self.log_apply_count >= 2:
@@ -1329,6 +1376,13 @@ class PrimaryFile(object):
 		if self.baseblock.is_baseblock_valid and self.new_log_file.baseblock.get_primary_sequence_number() < self.baseblock.get_secondary_sequence_number():
 			raise NotEligibleException('This log file cannot be applied')
 
+		log_entries = self.new_log_file.log_entries()
+		try:
+			first_log_entry = next(log_entries)
+		except StopIteration:
+			# No complete commit can be verified. Keep the primary object and its effective state untouched.
+			return RecoveryResult(entries_applied = 0, truncated = self.new_log_file.log_scan_truncated)
+
 		self.baseblock.effective_root_cell_offset = self.new_log_file.baseblock.effective_root_cell_offset
 		self.baseblock.effective_version = self.new_log_file.baseblock.effective_version
 		self.baseblock.use_old_cell_format = self.baseblock.effective_version in MINOR_VERSION_NUMBERS_FOR_OLD_CELL_FORMAT
@@ -1338,22 +1392,20 @@ class PrimaryFile(object):
 
 		self.create_writable_file_object()
 
-		for log_entry in self.new_log_file.log_entries():
-			self.last_sequence_number = log_entry.get_sequence_number()
-			self.baseblock.effective_flags = LogEntryFlagsToBaseBlockFlags(log_entry.get_flags(), self.baseblock.effective_flags)
-			self.baseblock.effective_hbins_data_size = log_entry.get_hbins_data_size()
+		entries_applied = 1
+		self._apply_new_log_entry(first_log_entry, callback)
 
-			for dirty_page in log_entry.dirty_pages(): # Apply dirty pages.
-				self.file.write_binary(dirty_page.primary_file_offset, dirty_page.get_bytes())
-
-			if callback is not None:
-				self.build_cell_maps()
-				callback()
+		for log_entry in log_entries:
+			self._apply_new_log_entry(log_entry, callback)
+			entries_applied += 1
 
 		self.log_apply_count += 1
+		self.log_entry_apply_count += entries_applied
 
 		if callback is None:
 			self.build_cell_maps()
+
+		return RecoveryResult([log_file_object], entries_applied = entries_applied, truncated = self.new_log_file.log_scan_truncated)
 
 	def apply_new_log_files(self, log_file_object_1, log_file_object_2, callback = None):
 		"""Apply two transaction log files (new format) to a primary file.
@@ -1392,19 +1444,25 @@ class PrimaryFile(object):
 
 		if self.baseblock.is_baseblock_valid:
 			try:
-				self.apply_new_log_file(first, callback)
+				first_result = self.apply_new_log_file(first, callback)
 			except NotEligibleException:
-				self.apply_new_log_file(second, callback)
-				return [second]
+				return self.apply_new_log_file(second, callback)
 			else:
 				if self.last_sequence_number is not None and second_baseblock.get_primary_sequence_number() == c_uint32(self.last_sequence_number + 1).value:
-					self.apply_new_log_file(second, callback)
-					return [first, second]
+					second_result = self.apply_new_log_file(second, callback)
+					applied_files = RecoveryResult(
+						first_result,
+						entries_applied = first_result.entries_applied,
+						truncated = first_result.truncated
+					)
+					applied_files.extend(second_result)
+					applied_files.entries_applied += second_result.entries_applied
+					applied_files.truncated = applied_files.truncated or second_result.truncated
+					return applied_files
 
-				return [first]
+				return first_result
 		else:
-			self.apply_new_log_file(second, callback) # This is how Windows works.
-			return [second]
+			return self.apply_new_log_file(second, callback) # This is how Windows works.
 
 class PrimaryFileTruncated(object):
 	"""This is a class for a truncated primary file, it provides methods to read the truncated file, to build the maps of cells, and to yield each cell.
