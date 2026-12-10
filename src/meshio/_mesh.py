@@ -305,13 +305,13 @@ class Mesh:
         }
 
     @classmethod
-    def read(cls, path_or_buf, file_format=None):
+    def read(cls, path_or_buf, file_format=None, **kwargs):
         # avoid circular import
         from ._helpers import read
 
         # 2021-02-21
         warn("meshio.Mesh.read is deprecated, use meshio.read instead")
-        return read(path_or_buf, file_format)
+        return read(path_or_buf, file_format, **kwargs)
 
     def cell_sets_to_data(self, data_name: str | None = None):
         # If possible, convert cell sets to integer cell data. This is possible if all

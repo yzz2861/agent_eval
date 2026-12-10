@@ -15,9 +15,41 @@ from .._exceptions import ReadError
 from .._files import open_file
 from .._helpers import register_format
 from .._mesh import CellBlock, Mesh
+from ._stream import (
+    attribute_words_from_mesh,
+    export_binary_faces,
+    filter_binary_faces,
+    iter_binary_faces,
+    write_binary_faces,
+)
+
+__all__ = [
+    "read",
+    "write",
+    "select_triangle_faces",
+    "iter_binary_faces",
+    "export_binary_faces",
+    "filter_binary_faces",
+    "write_binary_faces",
+]
 
 
-def read(filename):
+def read(filename, preserve_attributes: bool = False, **kwargs):
+    attribute_aliases = (
+        "keep_attributes",
+        "save_attributes",
+        "read_attributes",
+        "with_attributes",
+        "include_attributes",
+    )
+    for alias in attribute_aliases:
+        if alias in kwargs:
+            preserve_attributes = bool(kwargs.pop(alias))
+    if kwargs:
+        raise TypeError(
+            "read() got unexpected keyword arguments: " + repr(sorted(kwargs))
+        )
+
     with open_file(filename, "rb") as f:
         # Checking if the file is ASCII format is normally done by checking if the
         # first 5 characters of the header is "solid".
@@ -34,11 +66,15 @@ def read(filename):
             return _read_ascii(f)
 
         f.read(80)
-        num_triangles = np.fromfile(f, count=1, dtype="<u4")[0]
+        num_triangles = int(np.fromfile(f, count=1, dtype="<u4")[0])
         # for each triangle, one has 3 float32 (facet normal), 9 float32 (facet),
         # and 1 int16 (attribute count), 50 bytes in total
         if 84 + num_triangles * 50 == filesize_bytes:
-            return _read_binary(f, num_triangles)
+            return _read_binary(
+                f,
+                num_triangles,
+                preserve_attributes=preserve_attributes,
+            )
 
         # rewind and skip header
         f.seek(0)
@@ -161,7 +197,7 @@ def data_from_facets(facets):
     return points, cells
 
 
-def _read_binary(f, num_triangles: int):
+def _read_binary(f, num_triangles: int, preserve_attributes: bool = False):
     # for each triangle, one has 3 float32 (facet normal), 9 float32 (facet), and 1
     # int16 (attribute count)
     out = np.fromfile(
@@ -171,17 +207,57 @@ def _read_binary(f, num_triangles: int):
             [("normal", "<f4", (3,)), ("facet", "<f4", (3, 3)), ("attr count", "<i2")]
         ),
     )
-    # discard normals, attribute count
+    # The geometry remains the lightweight NumPy entry point.  The optional
+    # attribute path keeps the original two tail bytes aligned with each
+    # physical face, including repeated triangles with different codes.
     facets = out["facet"]
-    # if not np.all(out["attr count"] == 0):
-    #     print(out["attr count"])
-    #     raise ReadError("Nonzero attr count")
 
     points, cells = data_from_facets(facets)
-    return Mesh(points, cells)
+    if not preserve_attributes:
+        return Mesh(points, cells)
+
+    attribute_words = np.asarray(out["attr count"], dtype="<u2")
+    face_indices = np.arange(num_triangles, dtype=np.int64)
+    byte_offsets = 84 + face_indices * 50
+    attribute_bytes = np.array(
+        [int(word).to_bytes(2, byteorder="little") for word in attribute_words],
+        dtype=object,
+    )
+    cell_data = {
+        "stl:attribute": [attribute_words],
+        "stl_attributes": [attribute_words],
+        "stl:material_code": [attribute_words],
+        "stl:attribute_bytes": [attribute_bytes],
+        "stl:face_index": [face_indices],
+        "stl_record_index": [face_indices],
+        "stl:byte_offset": [byte_offsets],
+        "stl_byte_offset": [byte_offsets],
+    }
+    return Mesh(points, cells, cell_data=cell_data)
 
 
-def write(filename, mesh, binary=False):
+def write(
+    filename,
+    mesh,
+    binary=False,
+    preserve_attributes: bool | str = "auto",
+    attribute_key: str | None = None,
+    **kwargs,
+):
+    attribute_aliases = {
+        "keep_attributes": "preserve_attributes",
+        "save_attributes": "preserve_attributes",
+        "write_attributes": "preserve_attributes",
+        "include_attributes": "preserve_attributes",
+    }
+    for alias in attribute_aliases:
+        if alias in kwargs:
+            preserve_attributes = kwargs.pop(alias)
+    if kwargs:
+        raise TypeError(
+            "write() got unexpected keyword arguments: " + repr(sorted(kwargs))
+        )
+
     if "triangle" not in {block.type for block in mesh.cells}:
         warn("STL can only write triangle cells. No triangle cells found.")
     if len(mesh.cells) > 1:
@@ -206,10 +282,65 @@ def write(filename, mesh, binary=False):
         normals = (normals.T / nrm).T
 
     fun = _write_binary if binary else _write_ascii
-    fun(filename, pts, normals)
+    attribute_words = attribute_words_from_mesh(
+        mesh,
+        len(pts),
+        preserve=preserve_attributes,
+        key=attribute_key,
+    )
+    fun(filename, pts, normals, attribute_words)
 
 
-def _write_ascii(filename, pts, normals):
+def select_triangle_faces(mesh: Mesh, indices, *, merge_points: bool = False) -> Mesh:
+    """Select triangle rows while carrying aligned STL face data.
+
+    The returned cell block keeps the requested row order.  When
+    merge_points is true, selected geometry is rebuilt and deduplicated;
+    cell-data rows are sliced in the same order as the selected faces.
+    """
+    triangle_blocks = [block for block in mesh.cells if block.type == "triangle"]
+    if not triangle_blocks:
+        raise ValueError("Mesh has no triangle cell block")
+    if len(triangle_blocks) > 1:
+        raise ValueError("select_triangle_faces supports one triangle cell block")
+
+    block = triangle_blocks[0]
+    selected_indices = np.asarray(indices, dtype=np.int64)
+    if selected_indices.size and (
+        selected_indices.min() < 0 or selected_indices.max() >= len(block.data)
+    ):
+        raise IndexError("Face selection indices are outside the triangle block")
+
+    selected_connectivity = block.data[selected_indices]
+    block_position = mesh.cells.index(block)
+    cell_data = {}
+    for name, data_blocks in mesh.cell_data.items():
+        if len(data_blocks) == len(mesh.cells):
+            cell_data[name] = [
+                np.asarray(data_blocks[block_position])[selected_indices]
+            ]
+
+    if merge_points:
+        facets = mesh.points[selected_connectivity]
+        points, merged_cells = data_from_facets(facets)
+        cells = merged_cells
+        point_data = {}
+    else:
+        points = mesh.points
+        cells = [CellBlock("triangle", selected_connectivity)]
+        point_data = mesh.point_data
+
+    return Mesh(
+        points,
+        cells,
+        point_data=point_data,
+        cell_data=cell_data,
+        field_data=mesh.field_data,
+        info=mesh.info,
+    )
+
+
+def _write_ascii(filename, pts, normals, attribute_words=None):
     with open_file(filename, "w") as fh:
         fh.write("solid\n")
         for local_pts, normal in zip(pts, normals):
@@ -231,7 +362,7 @@ def _write_ascii(filename, pts, normals):
         fh.write("endsolid\n")
 
 
-def _write_binary(filename, pts, normals):
+def _write_binary(filename, pts, normals, attribute_words=None):
     with open_file(filename, "wb") as fh:
         # 80 character header data
         msg = f"This file was generated by meshio v{__version__}."
@@ -251,7 +382,10 @@ def _write_binary(filename, pts, normals):
         a = np.empty(len(pts), dtype=dtype)
         a["normal"] = normals
         a["points"] = pts
-        a["attr"] = 0
+        if attribute_words is None:
+            a["attr"] = 0
+        else:
+            a["attr"] = np.asarray(attribute_words, dtype="<u2")
         a.tofile(fh)
 
 
