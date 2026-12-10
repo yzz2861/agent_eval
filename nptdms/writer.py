@@ -492,14 +492,32 @@ def write_values(file, array):
 
 
 def write_string_values(file, strings):
-    encoded_strings = [String.encode(s) for s in strings]
-    lengths = np.fromiter(
-        (len(s) for s in encoded_strings), dtype=np.uint32, count=len(encoded_strings))
-    offsets = np.cumsum(lengths, dtype=np.uint32)
-    file.write(offsets.tobytes())
-    batch_size = 64
-    for i in range(0, len(encoded_strings), batch_size):
-        file.write(b''.join(encoded_strings[i:i + batch_size]))
+    if iter(strings) is strings:
+        strings = tuple(strings)
+
+    offset_bytes = bytearray()
+    offset = 0
+    for value in strings:
+        offset += len(String.encode(value))
+        offset_bytes += struct.pack('<L', offset)
+        if len(offset_bytes) >= 4096:
+            file.write(bytes(offset_bytes))
+            offset_bytes.clear()
+    if offset_bytes:
+        file.write(bytes(offset_bytes))
+
+    batch = []
+    batch_bytes = 0
+    for value in strings:
+        encoded = String.encode(value)
+        batch.append(encoded)
+        batch_bytes += len(encoded)
+        if len(batch) >= 64 or batch_bytes >= 65536:
+            file.write(b''.join(batch))
+            batch.clear()
+            batch_bytes = 0
+    if batch:
+        file.write(b''.join(batch))
 
 
 def object_data_size(data_type, data_values):
@@ -544,6 +562,8 @@ def _infer_dtype(data):
             return np.dtype('uint8')
         else:
             return np.dtype('int8')
+    if data and isinstance(data[0], (str, bytes)):
+        return np.dtype('O')
     return None
 
 
