@@ -19,6 +19,7 @@
 
 import contextlib
 import itertools
+import io
 import os
 import tempfile
 import unittest
@@ -68,6 +69,76 @@ TEST_PAIRS = tuple(
         ),
     )
 )
+
+
+FAILURE_SCHEMA = avro.schema.parse(
+    """
+    {
+      "type": "record",
+      "name": "FailureBatch",
+      "fields": [
+        {"name": "id", "type": "long"},
+        {
+          "name": "payload",
+          "type": {
+            "type": "record",
+            "name": "FailurePayload",
+            "fields": [
+              {"name": "prefix", "type": "string"},
+              {"name": "bad", "type": "string"}
+            ]
+          }
+        }
+      ]
+    }
+    """
+)
+
+
+class _DirectWriteDatumWriter(avro.io.DatumWriter):
+    """Encode directly so a failure can be injected after partial encoding."""
+
+    def write(self, datum: object, encoder: avro.io.BinaryEncoder) -> None:
+        self.write_data(self.writers_schema, datum, encoder)
+
+
+class _UnreadablePayload(dict):
+    def get(self, key: str, default: object = None) -> object:
+        if key == "bad":
+            raise OSError("local value is unreadable")
+        return super().get(key, default)
+
+
+class _FlakyPayload(dict):
+    bad_accesses = 0
+
+    def get(self, key: str, default: object = None) -> object:
+        if key == "bad":
+            self.bad_accesses += 1
+            if self.bad_accesses == 1:
+                raise OSError("local value is temporarily unreadable")
+            return self["bad"]
+        return super().get(key, default)
+
+
+class _BlockBufferSpy(io.BytesIO):
+    def __init__(self, initial: bytes = b"") -> None:
+        super().__init__(initial)
+        self.getvalue_count = 0
+        self.bytes_written = 0
+        self.truncate_sizes: list[int | None] = []
+
+    def write(self, data: bytes | bytearray) -> int:
+        self.bytes_written += len(data)
+        return super().write(data)
+
+    def getvalue(self) -> bytes:
+        self.getvalue_count += 1
+        return super().getvalue()
+
+    def truncate(self, size: int | None = None) -> int:
+        self.truncate_sizes.append(self.tell() if size is None else size)
+        return super().truncate(size)
 
 
 @contextlib.contextmanager
@@ -175,3 +246,101 @@ class TestDataFile(unittest.TestCase):
 
             with reader(path) as dfr:
                 self.assertRaises(StopIteration, next, dfr)
+
+    def test_failed_nested_record_is_rolled_back_before_next_record(self):
+        """A partially encoded record leaves no bytes or count in the block."""
+        path = self.tempfile()
+        good_record = {"id": 2, "payload": {"prefix": "ok", "bad": "good"}}
+
+        with avro.datafile.DataFileWriter(open(path, "wb"), _DirectWriteDatumWriter(), FAILURE_SCHEMA) as dfw:
+            failed_record = {"id": 1, "payload": _UnreadablePayload(prefix="abc")}
+            with self.assertRaises(OSError):
+                dfw.append(failed_record)
+
+            self.assertEqual(dfw.block_count, 0)
+            self.assertEqual(dfw.buffer_writer.tell(), 0)
+            self.assertEqual(dfw.buffer_writer.getvalue(), b"")
+
+            dfw.append(good_record)
+            sync_position = dfw.sync()
+            self.assertEqual(dfw.block_count, 0)
+
+        with reader(path) as dfr:
+            records = list(dfr)
+
+        self.assertEqual(records, [good_record])
+        self.assertEqual(sync_position, os.path.getsize(path))
+
+    def test_retrying_a_failed_record_writes_it_exactly_once(self):
+        """A rolled-back record can be retried without duplicating its bytes."""
+        path = self.tempfile()
+        payload = _FlakyPayload(prefix="before", bad="recovered")
+        record = {"id": 7, "payload": payload}
+        expected = {"id": 7, "payload": {"prefix": "before", "bad": "recovered"}}
+
+        with avro.datafile.DataFileWriter(open(path, "wb"), _DirectWriteDatumWriter(), FAILURE_SCHEMA) as dfw:
+            with self.assertRaises(OSError):
+                dfw.append(record)
+
+            self.assertEqual(payload.bad_accesses, 1)
+            self.assertEqual(dfw.block_count, 0)
+            dfw.append(record)
+            self.assertEqual(payload.bad_accesses, 2)
+            dfw.sync()
+
+        with reader(path) as dfr:
+            records = list(dfr)
+
+        self.assertEqual(records, [expected])
+
+    def test_repeated_failures_on_large_block_match_healthy_output(self):
+        """Failed records roll back at their checkpoint without copying the block."""
+        control_path = self.tempfile()
+        failure_path = self.tempfile()
+        prefix_records = [{"id": record_id, "payload": {"prefix": "p" * 128, "bad": "b" * 128}} for record_id in range(64)]
+        final_record = {"id": 64, "payload": {"prefix": "final", "bad": "ok"}}
+        expected_records = prefix_records + [final_record]
+
+        with avro.datafile.DataFileWriter(open(control_path, "wb"), _DirectWriteDatumWriter(), FAILURE_SCHEMA) as dfw:
+            for record in expected_records:
+                dfw.append(record)
+            control_sync_position = dfw.sync()
+
+        with avro.datafile.DataFileWriter(open(failure_path, "wb"), _DirectWriteDatumWriter(), FAILURE_SCHEMA) as dfw:
+            for record in prefix_records:
+                dfw.append(record)
+
+            prefix_size = dfw.buffer_writer.tell()
+            prefix_count = dfw.block_count
+            block_buffer = _BlockBufferSpy(dfw.buffer_writer.getvalue())
+            block_buffer.seek(prefix_size)
+            dfw._buffer_writer = block_buffer
+            dfw._buffer_encoder = avro.io.BinaryEncoder(block_buffer)
+
+            for failure_index in range(100):
+                failed_record = {
+                    "id": 1000 + failure_index,
+                    "payload": _UnreadablePayload(prefix="x" * 32),
+                }
+                with self.assertRaises(OSError):
+                    dfw.append(failed_record)
+
+            self.assertGreaterEqual(prefix_size, 16 * 1024)
+            self.assertEqual(dfw.block_count, prefix_count)
+            self.assertEqual(block_buffer.tell(), prefix_size)
+            self.assertEqual(block_buffer.getvalue_count, 0)
+            self.assertEqual(block_buffer.truncate_sizes, [prefix_size] * 100)
+            self.assertEqual(block_buffer.bytes_written, 100 * 35)
+
+            dfw.append(final_record)
+            failure_sync_position = dfw.sync()
+
+        with reader(control_path) as dfr:
+            control_records = list(dfr)
+        with reader(failure_path) as dfr:
+            failure_records = list(dfr)
+
+        self.assertEqual(control_records, expected_records)
+        self.assertEqual(failure_records, expected_records)
+        self.assertEqual(control_sync_position, failure_sync_position)
+        self.assertEqual(os.path.getsize(control_path), os.path.getsize(failure_path))

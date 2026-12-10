@@ -256,8 +256,20 @@ class DataFileWriter(_DataFileMetadata):
             self.block_count = 0
 
     def append(self, datum: object) -> None:
-        """Append a datum to the file."""
-        self.datum_writer.write(datum, self.buffer_encoder)
+        """Append a datum to the current block.
+
+        The record is encoded into the block buffer as one write boundary.
+        If encoding raises after producing partial bytes, those bytes are
+        removed and the block item count is unchanged. The writer remains
+        usable for the next datum or for retrying the failed datum.
+        """
+        buffer_position = self._buffer_writer.tell()
+        try:
+            self.datum_writer.write(datum, self._buffer_encoder)
+        except BaseException:
+            self._buffer_writer.truncate(buffer_position)
+            self._buffer_writer.seek(buffer_position)
+            raise
         self.block_count += 1
 
         # if the data to write is larger than the sync interval, write the block
