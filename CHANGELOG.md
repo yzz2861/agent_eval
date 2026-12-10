@@ -5,6 +5,10 @@ Changelog
 
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
+* Batch `SqliteStorage.peek_many()` queries to respect the connection's
+  variable limit, using one read transaction so a batch sees a consistent
+  snapshot even while writers update results.
+
 ## 3.5.4
 
 * Fix possible hang if worker holding the stop flag was killed while holding

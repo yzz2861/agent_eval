@@ -546,6 +546,33 @@ class TestSqliteStorage(StorageTests, BaseTestCase):
         curs = self.s.conn.execute('pragma busy_timeout')
         self.assertEqual(curs.fetchone(), (3000,))
 
+    @unittest.skipUnless(hasattr(sqlite3.Connection, 'setlimit'),
+                         'requires sqlite limit API')
+    def test_peek_many_variable_limit(self):
+        self.s.conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 50)
+        keys = []
+        expected = {}
+        for i in range(210):
+            key = 'k%03d' % i
+            keys.append(key)
+            if i % 5:
+                value = b'v%d' % i
+                self.s.put_data(key, value)
+                expected[key] = value
+
+        keys.extend('missing-%d' % i for i in range(10))
+        queries = []
+        self.s.conn.set_trace_callback(queries.append)
+        try:
+            result = self.s.peek_many(keys)
+        finally:
+            self.s.conn.set_trace_callback(None)
+
+        self.assertEqual(result, expected)
+        selects = [q for q in queries if q.lstrip().lower().startswith(
+            'select')]
+        self.assertLessEqual(len(selects), 6)
+
     def test_read_schedule_large(self):
         n = 5000
         base = datetime.datetime(2000, 1, 1)

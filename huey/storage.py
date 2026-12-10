@@ -850,6 +850,8 @@ class BaseSqlStorage(BaseStorage):
 
 class SqliteStorage(BaseSqlStorage):
     begin_sql = 'begin exclusive'
+    read_begin_sql = 'begin'
+    default_max_variable_number = 999
     integrity_error = getattr(sqlite3, 'IntegrityError', None)
     operational_error = getattr(sqlite3, 'OperationalError', None)
     table_kv = ('create table if not exists kv ('
@@ -1012,11 +1014,51 @@ class SqliteStorage(BaseSqlStorage):
                        (self.name, key), results=True)
         return res[0][0] if res else EmptyData
 
+    @contextlib.contextmanager
+    def read_transaction(self):
+        # Use a deferred transaction so readers do not block writers. In WAL
+        # mode every statement in the transaction sees the same snapshot.
+        with self.lock:
+            conn = self.conn
+            cursor = conn.cursor()
+            try:
+                cursor.execute(self.read_begin_sql)
+                yield cursor
+            except Exception:
+                conn.rollback()
+                raise
+            else:
+                conn.commit()
+            finally:
+                cursor.close()
+
+    def _max_variable_number(self, conn):
+        getlimit = getattr(conn, 'getlimit', None)
+        if getlimit is not None:
+            try:
+                return getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+            except (AttributeError, TypeError, ValueError):
+                pass
+        return self.default_max_variable_number
+
     def peek_many(self, keys):
-        return dict(self.sql(
-            'select key, value from kv where queue = ? and key in (%s)' %
-            ','.join('?' * len(keys)), (self.name,) + tuple(keys),
-            results=True))
+        keys = list(keys)
+        if not keys:
+            return {}
+
+        accum = {}
+        with self.read_transaction() as curs:
+            # Reserve one variable for the queue name. Querying all chunks in
+            # one transaction ensures readers never see values from different
+            # committed versions when a writer updates results concurrently.
+            chunk_size = max(1, self._max_variable_number(self.conn) - 1)
+            for i in range(0, len(keys), chunk_size):
+                chunk = keys[i:i + chunk_size]
+                query = ('select key, value from kv where queue = ? and '
+                         'key in (%s)' % ','.join('?' * len(chunk)))
+                curs.execute(query, (self.name,) + tuple(chunk))
+                accum.update(curs.fetchall())
+        return accum
 
     def pop_data(self, key):
         with self.db(commit=True) as curs:
