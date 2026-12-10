@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator, Generator, Iterable
 from functools import partial
 from pathlib import Path
 from queue import Empty, Queue, SimpleQueue
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any, Callable, Literal, Optional, Union
 from warnings import warn
 
@@ -42,7 +42,59 @@ def set_exception(fut: asyncio.Future, e: BaseException) -> None:
 
 
 _STOP_RUNNING_SENTINEL = object()
-_TxQueue = SimpleQueue[tuple[Optional[asyncio.Future], Callable[[], Any]]]
+
+
+class _WorkItem:
+    """
+    A single queued operation with its cancellation state.
+
+    The worker claims an item immediately before running its function.
+    A cancellation observed before the claim marks the item cancelled and
+    the worker drops it without touching SQLite.  A cancellation after the
+    claim cannot stop the synchronous sqlite3 call, so the operation runs
+    to completion and its outcome is delivered or logged normally.
+    """
+
+    __slots__ = ("future", "function", "cancellable", "_lock", "_cancelled", "_claimed")
+
+    def __init__(
+        self,
+        future: Optional[asyncio.Future],
+        function: Callable[[], Any],
+        *,
+        cancellable: bool = True,
+    ) -> None:
+        self.future = future
+        self.function = function
+        self.cancellable = cancellable
+        self._lock = Lock()
+        self._cancelled = False
+        self._claimed = False
+
+    def cancel(self) -> None:
+        """Request cancellation; effective only before the item is claimed."""
+        with self._lock:
+            self._cancelled = True
+
+    def claim(self) -> bool:
+        """Atomically claim the item for execution; False means skip it."""
+        with self._lock:
+            if self._claimed:
+                return False
+            if self.cancellable and (
+                self._cancelled or (self.future is not None and self.future.cancelled())
+            ):
+                return False
+            self._claimed = True
+            return True
+
+
+_TxQueue = SimpleQueue[_WorkItem]
+
+
+def _mark_item_cancelled(item: _WorkItem, future: asyncio.Future) -> None:
+    if future.cancelled():
+        item.cancel()
 
 
 def _connection_worker_thread(tx: _TxQueue):
@@ -56,15 +108,36 @@ def _connection_worker_thread(tx: _TxQueue):
         # even after connection is closed (so we can finalize all
         # futures)
 
-        future, function = tx.get()
+        queued = tx.get()
+        if isinstance(queued, _WorkItem):
+            item = queued
+        else:  # compatibility with raw (future, function) queue entries
+            future, function = queued
+            item = _WorkItem(future, function)
+
+        if not item.claim():
+            LOG.debug(
+                "operation %s cancelled before execution; skipping",
+                item.function,
+            )
+            future = item.future
+            if future is not None and not future.done():
+                try:
+                    future.get_loop().call_soon_threadsafe(future.cancel)
+                except RuntimeError:
+                    # The event loop is closed; no waiter remains to notify.
+                    pass
+            continue
+
+        future = item.future
 
         try:
-            LOG.debug("executing %s", function)
-            result = function()
+            LOG.debug("executing %s", item.function)
+            result = item.function()
 
             if future:
                 future.get_loop().call_soon_threadsafe(set_result, future, result)
-            LOG.debug("operation %s completed", function)
+            LOG.debug("operation %s completed", item.function)
 
             if result is _STOP_RUNNING_SENTINEL:
                 break
@@ -128,7 +201,7 @@ class Connection:
         except Exception:
             future = None
 
-        self._tx.put_nowait((future, close_and_stop))
+        self._tx.put_nowait(_WorkItem(future, close_and_stop, cancellable=False))
         return future
 
     @property
@@ -155,16 +228,26 @@ class Connection:
         function = partial(fn, *args, **kwargs)
         future = asyncio.get_event_loop().create_future()
 
-        self._tx.put_nowait((future, function))
+        item = _WorkItem(future, function)
+        future.add_done_callback(partial(_mark_item_cancelled, item))
 
-        return await future
+        self._tx.put_nowait(item)
+
+        try:
+            return await future
+        except asyncio.CancelledError:
+            # The caller was cancelled while the operation was queued or
+            # running; the worker drops it if not claimed yet, while a
+            # claimed write runs to completion.
+            item.cancel()
+            raise
 
     async def _connect(self) -> "Connection":
         """Connect to the actual sqlite database."""
         if self._connection is None:
             try:
                 future = asyncio.get_event_loop().create_future()
-                self._tx.put_nowait((future, self._connector))
+                self._tx.put_nowait(_WorkItem(future, self._connector))
                 self._connection = await future
             except BaseException:
                 self.stop()
