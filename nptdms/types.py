@@ -328,7 +328,7 @@ class TimeStamp(TdmsType):
             len(array), dtype=np.dtype([('second_fractions', '<u8'), ('seconds', '<i8')]))
         packed['second_fractions'] = second_fractions
         packed['seconds'] = seconds
-        return packed.tobytes()
+        return packed
 
 
 @tds_data_type(0x08000c, np.complex64)

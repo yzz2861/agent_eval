@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from io import BytesIO
+import tracemalloc
 import numpy as np
 import os
 import pytest
@@ -11,6 +12,33 @@ from nptdms import TdmsFile, TdmsWriter, RootObject, GroupObject, ChannelObject,
 from nptdms.test import scenarios
 from nptdms.timestamp import TimestampArray
 from nptdms.test.util import compare_arrays
+
+
+class LimitedBytesIO(BytesIO):
+    def __init__(self, write_limit):
+        super().__init__()
+        self.write_limit = write_limit
+
+    def write(self, data):
+        view = memoryview(data)
+        byte_limit = min(self.write_limit, view.nbytes)
+        return super().write(view.cast('B')[:byte_limit])
+
+
+class FailingBytesIO(BytesIO):
+    def __init__(self, fail_after=None):
+        super().__init__()
+        self.fail_after = fail_after
+
+    def write(self, data):
+        if self.fail_after is None:
+            raise OSError("unable to continue writing")
+        if self.tell() >= self.fail_after:
+            raise OSError("unable to continue writing")
+        remaining = self.fail_after - self.tell()
+        view = memoryview(data)
+        byte_limit = min(remaining, view.nbytes)
+        return super().write(view.cast('B')[:byte_limit])
 
 
 def test_can_read_tdms_file_after_writing():
@@ -769,3 +797,74 @@ def test_write_empty_void_data():
         channel_data = tdms_file["group1"]["channel1"].data
         assert channel_data.dtype == np.dtype('V8')
         compare_arrays(channel_data, np.array([], dtype=np.dtype('V8')))
+
+
+def test_short_writes_complete_segment_and_index():
+    values = np.arange(10_000, dtype=np.int64)
+    data_file = LimitedBytesIO(37)
+    index_file = LimitedBytesIO(37)
+
+    with TdmsWriter(data_file, index_file=index_file) as writer:
+        writer.write_segment(ChannelObject("group", "channel", values))
+
+    data_file.seek(0)
+    index_file.seek(0)
+    with TdmsFile.open(data_file) as tdms_file:
+        np.testing.assert_array_equal(tdms_file["group"]["channel"][:], values)
+    assert index_file.read(4) == b'TDSh'
+
+
+def test_short_writes_use_bounded_extra_memory():
+    values = np.arange(10_000, dtype=np.int64)
+    data_file = LimitedBytesIO(37)
+    index_file = LimitedBytesIO(37)
+
+    tracemalloc.start()
+    try:
+        with TdmsWriter(data_file, index_file=index_file) as writer:
+            writer.write_segment(ChannelObject("group", "channel", values))
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak_bytes < 512 * 1024
+
+
+@pytest.mark.parametrize("use_index_file", [False, True])
+def test_failed_segment_rolls_back_to_previous_complete_segment(use_index_file):
+    first_values = np.arange(10, dtype=np.int64)
+    second_values = np.arange(10, 20, dtype=np.int64)
+    data_file = FailingBytesIO(200)
+    index_file = FailingBytesIO(200) if use_index_file else False
+
+    with TdmsWriter(data_file, index_file=index_file) as writer:
+        writer.write_segment(ChannelObject("group", "channel", first_values))
+        first_data_size = data_file.tell()
+        first_index_size = index_file.tell() if use_index_file else None
+
+        with pytest.raises(OSError, match="unable to continue writing"):
+            writer.write_segment(ChannelObject("group", "channel", second_values))
+
+    assert data_file.tell() == first_data_size
+    data_file.seek(0)
+    with TdmsFile.open(data_file) as tdms_file:
+        np.testing.assert_array_equal(tdms_file["group"]["channel"][:], first_values)
+
+    if use_index_file:
+        assert index_file.tell() == first_index_size
+        index_file.seek(0)
+        with TdmsFile.open(index_file) as index_tdms_file:
+            assert len(index_tdms_file["group"]["channel"]) == len(first_values)
+
+
+def test_index_failure_rolls_back_main_and_index_segments():
+    values = np.arange(10, dtype=np.int64)
+    data_file = BytesIO()
+    index_file = FailingBytesIO()
+
+    with pytest.raises(OSError, match="unable to continue writing"):
+        with TdmsWriter(data_file, index_file=index_file) as writer:
+            writer.write_segment(ChannelObject("group", "channel", values))
+
+    assert data_file.tell() == 0
+    assert index_file.tell() == 0

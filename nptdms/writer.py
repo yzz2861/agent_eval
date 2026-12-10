@@ -187,12 +187,23 @@ class TdmsWriter(object):
         path_object_pairs.sort(key=lambda p: _path_ordering_key(p[0]))
 
         _objects = [p[1] for p in path_object_pairs]
-        segment = TdmsSegment(_objects, version=self._tdms_version)
-        segment.write(self._file)
-
+        data_start = _stream_position(self._file)
+        index_start = None
         if self._index_file is not None:
-            segment = TdmsSegment(_objects, is_index_file=True, version=self._tdms_version)
-            segment.write(self._index_file)
+            index_start = _stream_position(self._index_file)
+
+        try:
+            segment = TdmsSegment(_objects, version=self._tdms_version)
+            segment.write(self._file)
+
+            if self._index_file is not None:
+                segment = TdmsSegment(_objects, is_index_file=True, version=self._tdms_version)
+                segment.write(self._index_file)
+        except BaseException:
+            _truncate_stream(self._file, data_start)
+            if self._index_file is not None:
+                _truncate_stream(self._index_file, index_start)
+            raise
 
         self._root_written = True
         self._groups_written.update(groups_included)
@@ -232,8 +243,10 @@ class TdmsSegment(object):
         toc = ['kTocMetaData', 'kTocRawData', 'kTocNewObjList']
         leadin = self.leadin(toc, metadata_size)
 
-        file.write(b''.join(val.bytes for val in leadin))
-        file.write(b''.join(val.bytes for val in metadata))
+        for value in leadin:
+            _write_all(file, value.bytes)
+        for value in metadata:
+            _write_all(file, value.bytes)
         if not self.is_index_file:
             self._write_data(file)
 
@@ -461,7 +474,7 @@ def write_data(file, tdms_object):
         # creating a Python TimeStamp object per element by using a
         # vectorized numpy-based conversion when the data is array-like.
         if isinstance(tdms_object.data, np.ndarray) and tdms_object.data.dtype.kind == 'M':
-            file.write(TimeStamp.to_array_bytes(tdms_object.data))
+            _write_all(file, TimeStamp.to_array_bytes(tdms_object.data))
         else:
             write_values(file, tdms_object.data)
     elif tdms_object.data_type == String:
@@ -482,13 +495,14 @@ def to_file(file, array):
     if array.dtype.kind in 'biufc':
         array = array.astype(array.dtype.newbyteorder('<'), copy=False)
     try:
-        file.write(memoryview(array))
+        _write_all(file, memoryview(array))
     except (TypeError, BufferError, UnsupportedOperation):
-        file.write(array.tobytes())
+        _write_all(file, array.tobytes())
 
 
 def write_values(file, array):
-    file.write(b''.join(_to_tdms_value(val).bytes for val in array))
+    for value in array:
+        _write_all(file, _to_tdms_value(value).bytes)
 
 
 def write_string_values(file, strings):
@@ -496,10 +510,47 @@ def write_string_values(file, strings):
     lengths = np.fromiter(
         (len(s) for s in encoded_strings), dtype=np.uint32, count=len(encoded_strings))
     offsets = np.cumsum(lengths, dtype=np.uint32)
-    file.write(offsets.tobytes())
+    _write_all(file, memoryview(offsets))
     batch_size = 64
     for i in range(0, len(encoded_strings), batch_size):
-        file.write(b''.join(encoded_strings[i:i + batch_size]))
+        _write_all(file, b''.join(encoded_strings[i:i + batch_size]))
+
+
+def _write_all(file, data):
+    view = memoryview(data)
+    if view.contiguous:
+        try:
+            view = view.cast('B')
+        except (TypeError, BufferError):
+            pass
+    while view.nbytes:
+        bytes_written = file.write(view)
+        if bytes_written is None:
+            return
+        if type(bytes_written) is not int or bytes_written < 0 or bytes_written > view.nbytes:
+            raise OSError("File write returned an invalid number of bytes")
+        if bytes_written == 0:
+            raise OSError("File write made no progress")
+        if view.itemsize != 1 and bytes_written % view.itemsize != 0:
+            raise OSError("File write returned a partial multi-byte item")
+        view = view[bytes_written // view.itemsize:]
+
+
+def _stream_position(file):
+    try:
+        return file.tell()
+    except (AttributeError, OSError, UnsupportedOperation):
+        return None
+
+
+def _truncate_stream(file, position):
+    if position is None:
+        return
+    try:
+        file.seek(position)
+        file.truncate(position)
+    except (AttributeError, OSError, UnsupportedOperation):
+        pass
 
 
 def object_data_size(data_type, data_values):
