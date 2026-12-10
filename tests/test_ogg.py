@@ -5,7 +5,7 @@ import subprocess
 from io import BytesIO
 
 from tests import TestCase, DATA_DIR, get_temp_copy
-from mutagen.ogg import OggPage, error as OggError
+from mutagen.ogg import OggPage, OggPacketReader, error as OggError
 from mutagen._util import cdata
 from mutagen import _util
 
@@ -25,6 +25,14 @@ class TOggPage(TestCase):
         for page in pages:
             page.serial = 1
         self.pages = pages
+
+    @staticmethod
+    def _read_packets(pages, strict=False):
+        reader = OggPacketReader(strict=strict)
+        packets = []
+        for page in pages:
+            packets.extend(reader.feed(page))
+        return packets
 
     def test_to_packets_empty_page(self):
         pages = [OggPage(), OggPage()]
@@ -327,6 +335,250 @@ class TOggPage(TestCase):
             page.complete = False
         self.failUnlessRaises(
             ValueError, OggPage.to_packets, self.pages, strict=True)
+
+    def test_packet_reader_spanning_pages(self):
+        pages = [OggPage(), OggPage(), OggPage()]
+        pages[0].packets = [b"a" * 255]
+        pages[0].complete = False
+        pages[1].sequence = 1
+        pages[1].continued = True
+        pages[1].packets = [b"b" * 6, b"c" * 4]
+        pages[2].sequence = 2
+        pages[2].packets = [b"d"]
+        for index, page in enumerate(pages):
+            page.offset = index * 100
+
+        packets = self._read_packets(pages, strict=True)
+        self.assertEqual(
+            [packet.data for packet in packets],
+            [b"a" * 255 + b"b" * 6, b"c" * 4, b"d"])
+        self.assertEqual(
+            [packet.page_offset for packet in packets], [0, 100, 200])
+
+    def test_packet_reader_contradictory_continuation(self):
+        pages = [OggPage(), OggPage()]
+        pages[0].packets = [b"a" * 255]
+        pages[0].complete = False
+        pages[0].offset = 10
+        pages[1].sequence = 1
+        pages[1].packets = [b"b" * 6, b"c" * 4]
+        pages[1].offset = 20
+
+        packets = self._read_packets(pages, strict=False)
+        self.assertEqual(
+            [(packet.data, packet.page_offset) for packet in packets],
+            [(b"b" * 6, 20), (b"c" * 4, 20)])
+
+        reader = OggPacketReader(strict=True)
+        reader.feed(pages[0])
+        self.assertRaises(ValueError, reader.feed, pages[1])
+
+    def test_packet_reader_strict_sequence_gap(self):
+        pages = [OggPage(), OggPage()]
+        pages[0].packets = [b"a"]
+        pages[1].sequence = 2
+        pages[1].packets = [b"b"]
+
+        reader = OggPacketReader(strict=True)
+        reader.feed(pages[0])
+        self.assertRaises(ValueError, reader.feed, pages[1])
+
+    def test_packet_reader_nonstrict_sequence_gap(self):
+        pages = [OggPage(), OggPage()]
+        pages[0].packets = [b"a" * 255]
+        pages[0].complete = False
+        pages[1].sequence = 2
+        pages[1].packets = [b"b"]
+
+        reader = OggPacketReader()
+        packets = []
+        for page in pages:
+            packets.extend(reader.feed(page))
+        self.assertEqual([packet.data for packet in packets], [b"b"])
+        self.assertEqual(reader.incomplete_packets(), {})
+
+    def test_packet_reader_strict_continued_without_previous_page(self):
+        page = OggPage()
+        page.continued = True
+        page.packets = [b"a"]
+
+        reader = OggPacketReader(strict=True)
+        self.assertRaises(ValueError, reader.feed, page)
+
+    def test_packet_reader_restarts_stream_after_end(self):
+        pages = [OggPage(), OggPage()]
+        pages[0].packets = [b"a"]
+        pages[0].last = True
+        pages[1].packets = [b"b"]
+
+        packets = self._read_packets(pages, strict=True)
+        self.assertEqual([packet.data for packet in packets], [b"a", b"b"])
+
+    def test_packet_reader_truncated_packet(self):
+        page = OggPage()
+        page.packets = [b"a" * 255]
+        page.complete = False
+
+        self.assertEqual(self._read_packets([page]), [])
+
+        reader = OggPacketReader(strict=True)
+        reader.feed(page)
+        self.assertEqual(reader.feed(OggPage()), [])
+        self.assertEqual(reader.incomplete_packets(), {0: b"a" * 255})
+
+    def test_packet_reader_complete_at_segment_boundary(self):
+        pages = [OggPage(), OggPage()]
+        pages[0].packets = [b"a" * 255]
+        pages[0].complete = False
+        pages[0].offset = 10
+        pages[1].sequence = 1
+        pages[1].continued = True
+        pages[1].packets = [b"", b"b"]
+        pages[1].offset = 20
+
+        packets = self._read_packets(pages, strict=True)
+        self.assertEqual(
+            [packet.data for packet in packets], [b"a" * 255, b"b"])
+        self.assertEqual(
+            [packet.page_offset for packet in packets], [10, 20])
+
+    def test_packet_reader_starts_new_incomplete_packet_after_complete(self):
+        pages = [OggPage(), OggPage(), OggPage()]
+        pages[0].packets = [b"a" * 255]
+        pages[0].complete = False
+        pages[0].offset = 10
+        pages[1].sequence = 1
+        pages[1].continued = True
+        pages[1].complete = False
+        pages[1].packets = [b"b", b"c" * 255]
+        pages[1].offset = 20
+        pages[2].sequence = 2
+        pages[2].continued = True
+        pages[2].packets = [b"d"]
+        pages[2].offset = 30
+
+        reader = OggPacketReader(strict=True)
+        self.assertEqual(reader.feed(pages[0]), [])
+        packets = reader.feed(pages[1])
+        self.assertEqual(
+            [(packet.data, packet.page_offset) for packet in packets],
+            [(b"a" * 255 + b"b", 10)])
+        self.assertEqual(reader.incomplete_packets(), {0: b"c" * 255})
+        packets = reader.feed(pages[2])
+        self.assertEqual(
+            [(packet.data, packet.page_offset) for packet in packets],
+            [(b"c" * 255 + b"d", 20)])
+
+    def test_packet_reader_empty_page_keeps_incomplete_packet(self):
+        pages = [OggPage(), OggPage(), OggPage()]
+        pages[0].packets = [b"a" * 255]
+        pages[0].complete = False
+        pages[1].serial = 1
+        pages[1].packets = []
+        pages[2].sequence = 1
+        pages[2].continued = True
+        pages[2].packets = [b"b"]
+
+        packets = self._read_packets(pages, strict=True)
+        self.assertEqual([packet.data for packet in packets],
+                         [b"a" * 255 + b"b"])
+
+    def test_packet_reader_multiplexed_streams(self):
+        pages = []
+        expected = {}
+        for serial in range(8):
+            packet = bytes((serial + 1,)) * (255 * 30 + serial)
+            expected[serial] = [packet, bytes((serial + 10,)) * 32]
+            stream_pages = OggPage.from_packets(
+                expected[serial], default_size=255 * 8, wiggle_room=0)
+            for index, page in enumerate(stream_pages):
+                page.serial = serial
+                page.sequence = index
+                page.offset = index * 1000 + serial
+            pages.extend(stream_pages)
+
+        pages.sort(key=lambda page: (page.sequence, page.serial))
+        packets = self._read_packets(pages)
+
+        by_serial = {}
+        for packet in packets:
+            by_serial.setdefault(packet.serial, []).append(packet.data)
+        self.assertEqual(by_serial, expected)
+        self.assertTrue(any(not page.complete for page in pages))
+        self.assertEqual(
+            [packet.serial for packet in packets],
+            sorted(expected) + sorted(expected))
+
+    def test_packet_reader_multiplexed_keeps_other_stream_order(self):
+        pages = []
+        for serial in range(2):
+            stream_pages = OggPage.from_packets(
+                [bytes((serial + 1,)) * 300, bytes((serial + 3,)) * 4])
+            for index, page in enumerate(stream_pages):
+                page.serial = serial
+                page.sequence = index
+            pages.extend(stream_pages)
+
+        pages.sort(key=lambda page: (page.sequence, page.serial))
+        packets = self._read_packets(pages)
+        self.assertEqual(
+            [packet.data for packet in packets],
+            [b"\x01" * 300, b"\x02" * 300, b"\x01\x01\x01\x01",
+             b"\x02\x02\x02\x02"])
+
+    def test_packet_reader_releases_delivered_packet(self):
+        pages = [OggPage(), OggPage(), OggPage()]
+        pages[0].packets = [b"a" * 255, b"b" * 255]
+        pages[0].complete = False
+        pages[1].serial = 1
+        pages[1].packets = [b"other"]
+        pages[2].sequence = 1
+        pages[2].continued = True
+        pages[2].packets = [b"c", b"d"]
+
+        reader = OggPacketReader()
+        self.assertEqual([packet.data for packet in reader.feed(pages[0])],
+                         [b"a" * 255])
+        self.assertEqual([packet.data for packet in reader.feed(pages[1])],
+                         [b"other"])
+        self.assertEqual(reader.incomplete_packets(),
+                         {0: b"b" * 255})
+        self.assertEqual([packet.data for packet in reader.feed(pages[2])],
+                         [b"b" * 255 + b"c", b"d"])
+        self.assertEqual(reader.incomplete_packets(), {})
+
+    def test_packet_reader_uses_page_offsets_without_rereading(self):
+        class CountingFile(object):
+            def __init__(self, data):
+                self.fileobj = BytesIO(data)
+                self.reads = 0
+
+            def tell(self):
+                return self.fileobj.tell()
+
+            def read(self, size=-1):
+                self.reads += 1
+                return self.fileobj.read(size)
+
+        pages = [OggPage(), OggPage()]
+        pages[0].packets = [b"a" * 255]
+        pages[0].complete = False
+        pages[1].sequence = 1
+        pages[1].continued = True
+        pages[1].packets = [b"b"]
+        data = b"".join(page.write() for page in pages)
+
+        fileobj = CountingFile(data)
+        reader = OggPacketReader()
+        first = OggPage(fileobj)
+        second = OggPage(fileobj)
+        self.assertEqual(reader.feed(first), [])
+        packets = reader.feed(second)
+
+        self.assertEqual([packet.data for packet in packets],
+                         [b"a" * 255 + b"b"])
+        self.assertEqual(packets[0].page_offset, first.offset)
+        self.assertEqual(fileobj.tell(), len(data))
 
     def test_from_packets_short_enough(self):
         packets = [b"1" * 200, b"2" * 200, b"3" * 200]

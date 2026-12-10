@@ -34,6 +34,121 @@ class error(MutagenError):
     pass
 
 
+class OggPacket(bytes):
+    """A complete Ogg packet from a logical bitstream.
+
+    Attributes:
+        data (`bytes`): raw packet data
+        serial (`int`): logical stream serial number
+        page_offset (`int` or `None`): offset of the page that starts
+            the packet
+    """
+
+    def __init__(self, data, serial, page_offset):
+        self.serial = serial
+        self.page_offset = page_offset
+
+    def __new__(cls, data, serial, page_offset):
+        return bytes.__new__(cls, data)
+
+    @property
+    def data(self):
+        return bytes(self)
+
+    def __repr__(self):
+        return "%s(%r, serial=%r, page_offset=%r)" % (
+            type(self).__name__, bytes(self), self.serial, self.page_offset)
+
+    __hash__ = bytes.__hash__
+
+
+class _OggStreamPacketState(object):
+
+    __slots__ = ["sequence", "continued", "chunks", "offset"]
+
+    def __init__(self, page):
+        self.sequence = page.sequence
+        self.continued = False
+        self.chunks = []
+        self.offset = page.offset
+
+
+class OggPacketReader(object):
+    """Assemble packets from pages in a multiplexed Ogg bitstream.
+
+    Pages may be supplied in their physical order. Packet state is kept
+    separately for every logical stream, so pages belonging to another
+    stream do not interrupt a packet spanning pages.
+    """
+
+    def __init__(self, strict=False):
+        self.strict = strict
+        self._streams = {}
+
+    def incomplete_packets(self):
+        """Return unfinished packets still held for each logical stream."""
+
+        return {
+            serial: b"".join(state.chunks)
+            for serial, state in self._streams.items()
+            if state.continued
+        }
+
+    def feed(self, page):
+        """Process one page and return packets completed by it."""
+
+        if not page.packets:
+            return []
+
+        state = self._streams.get(page.serial)
+        if state is None:
+            if self.strict and page.continued:
+                raise ValueError("continued packet has no previous page")
+            state = _OggStreamPacketState(page)
+            self._streams[page.serial] = state
+        elif state.sequence + 1 != page.sequence:
+            if self.strict:
+                raise ValueError("bad sequence number in %r" % page)
+            state = _OggStreamPacketState(page)
+            self._streams[page.serial] = state
+        else:
+            state.sequence = page.sequence
+
+        packets = []
+        if page.continued:
+            if not state.continued:
+                if self.strict:
+                    raise ValueError("page continues a completed packet")
+                state = _OggStreamPacketState(page)
+                self._streams[page.serial] = state
+        else:
+            if state.continued and self.strict:
+                raise ValueError("incomplete packet was not continued")
+            state = _OggStreamPacketState(page)
+            self._streams[page.serial] = state
+
+        for index, data in enumerate(page.packets):
+            is_last = index == len(page.packets) - 1
+            if state.chunks or (page.continued and index == 0):
+                state.chunks.append(data)
+            else:
+                state.chunks = [data]
+                state.offset = page.offset
+
+            if not is_last or page.complete:
+                packets.append(OggPacket(
+                    b"".join(state.chunks), page.serial, state.offset))
+                state.chunks = []
+                state.offset = None
+
+        if page.complete:
+            self._streams.pop(page.serial, None)
+        else:
+            state.continued = True
+
+        return packets
+
+
 class OggPage(object):
     """A single Ogg page (not necessarily a single encoded packet).
 
