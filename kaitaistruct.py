@@ -868,17 +868,122 @@ class KaitaiStream:
         return bytes(a ^ b for a, b in zip(data, itertools.cycle(key)))
 
     @staticmethod
-    def process_rotate_left(data, amount, group_size):
-        if group_size != 1:
-            msg = f"unable to rotate group of {group_size} bytes yet"
-            raise NotImplementedError(msg)
+    def normalize_rotate_args(amount, group_size, byteorder):
+        if isinstance(group_size, bool) or not isinstance(group_size, int):
+            msg = "group size must be a positive integer"
+            raise InvalidArgumentError(msg)
+        if group_size < 1:
+            msg = f"group size must be a positive integer, got {group_size}"
+            raise InvalidArgumentError(msg)
+        if isinstance(amount, bool) or not isinstance(amount, int):
+            msg = "rotation amount must be an integer"
+            raise InvalidArgumentError(msg)
 
-        anti_amount = -amount % (group_size * 8)
+        if isinstance(byteorder, str):
+            normalized = byteorder.lower()
+            if normalized in {"big", "be", ">"}:
+                byteorder = "big"
+            elif normalized in {"little", "le", "<"}:
+                byteorder = "little"
+            else:
+                msg = f"invalid byte order {byteorder!r}, expected 'big' or 'little'"
+                raise InvalidArgumentError(msg)
+        else:
+            msg = "byte order must be a string ('big' or 'little')"
+            raise InvalidArgumentError(msg)
 
-        r = bytearray(data)
-        for i, byte in enumerate(r):
-            r[i] = (byte << amount) & 0xFF | (byte >> anti_amount)
-        return bytes(r)
+        return amount % (group_size * 8), byteorder
+
+    @staticmethod
+    def process_rotate_left(data, amount, group_size, byteorder="big"):
+        """Rotate each group of `group_size` bytes left by `amount` bits.
+
+        A group is treated as one integer in `byteorder` (``"big"`` by default,
+        or ``"little"``). This makes the rotated value recoverable with the
+        matching field byte order even when the group spans several bytes.
+
+        Only complete groups are transformed. If the input ends with a partial
+        group, `IncompleteGroupError` reports the exact ``[tail_start, tail_end)``
+        byte range (also available as ``bytes_needed`` / ``bytes_available``).
+        Use `process_rotate_left_stream()` when the data arrives in chunks.
+        """
+        amount, byteorder = KaitaiStream.normalize_rotate_args(
+            amount, group_size, byteorder
+        )
+
+        try:
+            view = memoryview(data)
+        except TypeError:
+            msg = "data must be a bytes-like object"
+            raise InvalidArgumentError(msg) from None
+
+        if view.ndim != 1:
+            msg = "data must be a one-dimensional bytes-like object"
+            raise InvalidArgumentError(msg)
+        if view.format != "B" or not view.contiguous:
+            view = memoryview(view.tobytes())
+
+        length = len(view)
+        full_length = length - length % group_size
+        if full_length != length:
+            msg = (
+                f"data ends with {length - full_length} byte(s) at offsets "
+                f"[{full_length}, {length}) that do not form a complete "
+                f"{group_size}-byte group (need {group_size - length + full_length} "
+                "more byte(s))"
+            )
+            raise IncompleteGroupError(msg, group_size, full_length, length)
+
+        if amount == 0:
+            return bytes(view)
+
+        if group_size == 1:
+            anti_amount = 8 - amount
+            return bytes(
+                (byte << amount) & 0xFF | (byte >> anti_amount) for byte in view
+            )
+
+        bits = group_size * 8
+        mask = (1 << bits) - 1
+
+        def rotated_groups():
+            for start in range(0, full_length, group_size):
+                end = start + group_size
+                value = int.from_bytes(view[start:end], byteorder)
+                rotated = ((value << amount) | (value >> (bits - amount))) & mask
+                yield from rotated.to_bytes(group_size, byteorder)
+
+        return bytes(rotated_groups())
+
+    @staticmethod
+    def process_rotate_left_stream(amount, group_size=1, byteorder="big"):
+        """Return a chunked left-rotation transformer for `group_size`-byte groups.
+
+        Feed arbitrary chunks with `.feed()`; it returns the complete groups that
+        became available. A partial group stays in a small carry buffer and its
+        exact absolute range is available through `.pending_range`.
+        """
+        return RotateLeftStream(amount, group_size, byteorder)
+
+    @staticmethod
+    def process_rotate_left_chunks(
+        chunks, amount, group_size=1, byteorder="big", pad=None
+    ):
+        """Yield rotated complete groups as chunks arrive.
+
+        If the stream ends with a partial group, it raises `IncompleteGroupError`
+        unless enough `pad` bytes are supplied to complete the last group.
+        """
+        stream = RotateLeftStream(amount, group_size, byteorder)
+        if isinstance(chunks, (bytes, bytearray, memoryview)):
+            chunks = (chunks,)
+        for chunk in chunks:
+            result = stream.feed(chunk)
+            if result:
+                yield result
+        result = stream.finish(pad)
+        if result:
+            yield result
 
     # endregion
 
@@ -1034,6 +1139,111 @@ class KaitaiStream:
         self.write_back_handler.write_back(parent)
 
 
+class RotateLeftStream:
+    """Incremental left-rotation of fixed-size byte groups.
+
+    The transformer keeps only a partial group (strictly fewer than `group_size`
+    bytes) between calls. Complete groups are returned by `feed()` immediately,
+    so a caller does not need to buffer the whole input or the whole output.
+
+    `pending_range` contains the half-open absolute range of the bytes still
+    waiting for padding, or `None` when the stream is aligned to a group.
+    """
+
+    def __init__(self, amount, group_size=1, byteorder="big"):
+        self._amount, self._byteorder = KaitaiStream.normalize_rotate_args(
+            amount, group_size, byteorder
+        )
+        self.group_size = group_size
+        self._pending = bytearray()
+        self._total_in = 0
+
+    @property
+    def pending_range(self):
+        if not self._pending:
+            return None
+        return self._total_in - len(self._pending), self._total_in
+
+    @property
+    def tail_range(self):
+        """Alias for `pending_range` used by record-tail callers."""
+        return self.pending_range
+
+    @property
+    def pending(self):
+        """The bytes still waiting for the rest of their group."""
+        return bytes(self._pending)
+
+    def feed(self, chunk):
+        """Consume `chunk` and return all newly completed rotated groups."""
+        try:
+            view = memoryview(chunk)
+        except TypeError:
+            msg = "chunk must be a bytes-like object"
+            raise InvalidArgumentError(msg) from None
+
+        if view.ndim != 1:
+            msg = "chunk must be a one-dimensional bytes-like object"
+            raise InvalidArgumentError(msg)
+        if view.format != "B" or not view.contiguous:
+            view = memoryview(view.tobytes())
+        if not view:
+            return b""
+
+        self._total_in += len(view)
+        if self._pending:
+            self._pending.extend(view)
+            data = self._pending
+        else:
+            data = view
+
+        full_length = len(data) - len(data) % self.group_size
+        if full_length == 0:
+            if not self._pending:
+                self._pending.extend(data)
+            return b""
+
+        result = KaitaiStream.process_rotate_left(
+            data[:full_length], self._amount, self.group_size, self._byteorder
+        )
+        if self._pending:
+            del self._pending[:full_length]
+        else:
+            self._pending.extend(data[full_length:])
+        return result
+
+    def finish(self, pad=None):
+        """Finish the stream, optionally padding the last partial group.
+
+        With no padding, a partial group raises `IncompleteGroupError` carrying
+        its exact absolute range. The same error is raised if `pad` is still
+        shorter than the missing part.
+        """
+        if not self._pending:
+            return b""
+        if pad is None:
+            tail_start, tail_end = self.pending_range
+            missing = self.group_size - len(self._pending)
+            msg = (
+                f"data ends with {tail_end - tail_start} byte(s) at offsets "
+                f"[{tail_start}, {tail_end}) that do not form a complete "
+                f"{self.group_size}-byte group (need {missing} more byte(s))"
+            )
+            raise IncompleteGroupError(msg, self.group_size, tail_start, tail_end)
+
+        result = self.feed(pad)
+        if self._pending:
+            tail_start, tail_end = self.pending_range
+            missing = self.group_size - len(self._pending)
+            msg = (
+                f"data ends with {tail_end - tail_start} byte(s) at offsets "
+                f"[{tail_start}, {tail_end}) that do not form a complete "
+                f"{self.group_size}-byte group (need {missing} more byte(s))"
+            )
+            raise IncompleteGroupError(msg, self.group_size, tail_start, tail_end)
+        return result
+
+
 class KaitaiStructError(Exception):
     """Common ancestor for all errors originating from correct Kaitai Struct usage.
 
@@ -1078,6 +1288,28 @@ class EndOfStreamError(KaitaiStructError, EOFError):
         super().__init__(msg, None)
         self.bytes_needed = bytes_needed
         self.bytes_available = bytes_available
+
+
+class IncompleteGroupError(EndOfStreamError, InvalidArgumentError):
+    """Raised when the input ends in the middle of a byte group.
+
+    `tail_start` and `tail_end` give the exact half-open range of the incomplete
+    group. `group_size`, `bytes_needed`, `bytes_available` and `missing_bytes`
+    describe how many bytes are present and how many are still required.
+    """
+
+    # pylint: disable=super-init-not-called
+    def __init__(self, msg, group_size, tail_start, tail_end):
+        self.args = (msg,)
+        self.src_path = None
+        self.group_size = group_size
+        self.tail_start = tail_start
+        self.tail_end = tail_end
+        self.tail_length = tail_end - tail_start
+        self.valid_bytes = tail_start
+        self.bytes_needed = group_size
+        self.bytes_available = self.tail_length
+        self.missing_bytes = group_size - self.tail_length
 
 
 class NoTerminatorFoundError(EndOfStreamError):

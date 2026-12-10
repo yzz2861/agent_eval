@@ -19,3 +19,18 @@ Further reading:
 * [About API implemented in this library](https://doc.kaitai.io/stream_api.html)
 * [Python-specific notes](https://doc.kaitai.io/lang_python.html) in KS
   documentation discuss installation and usage of this runtime
+
+## Grouped rotate-left processing
+
+`KaitaiStream.process_rotate_left(data, amount, group_size, byteorder)` rotates
+each complete `group_size`-byte group as one value. The optional `byteorder` is
+`"big"` (default) or `"little"`, so the same field can be recovered with its
+own byte order after the transform.
+
+For input delivered in chunks, `KaitaiStream.process_rotate_left_stream(amount,
+group_size, byteorder)` returns a transformer with `feed(chunk)`, `pending_range`
+and `finish()`. Complete groups are returned as soon as they are available;
+only the incomplete tail (always shorter than one group) is retained between
+feeds. An incomplete input or unfinished stream raises `IncompleteGroupError`,
+which reports the exact half-open tail range through `tail_start` / `tail_end`
+and the missing byte count through `bytes_needed` / `bytes_available`.
