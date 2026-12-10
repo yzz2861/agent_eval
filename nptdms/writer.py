@@ -23,8 +23,11 @@ class TdmsWriter(object):
 
     @classmethod
     def defragment(cls, source, destination, version=4712, index_file=False):
-        """ Defragemnts an existing TdmsFile by loading and moving each Object to a separate channel
-        to stream read one consecutive part of the file for faster access.
+        """ Defragments an existing TdmsFile by moving each channel into one contiguous segment.
+
+        Supported fixed-width channels are copied chunk by chunk so the complete
+        source archive does not need to stay in Python memory. An incomplete final
+        segment contributes only decoded samples that were physically available.
 
         :param source: Either the path to the tdms file to read
             as a string or pathlib.Path, or an already opened file.
@@ -39,25 +42,28 @@ class TdmsWriter(object):
             If ``destination`` is a readable object ``index_file`` can either be a redable object or ``False``
             to store a ``.tdms_index`` file inside of the submitted object or not.
         """
-        file = TdmsFile(source, raw_timestamps=True)
-        with cls(destination, version=version, index_file=index_file) as new_file:
-            new_file.write_segment([RootObject(file.properties)])
-            for group in file.groups():
-                new_file.write_segment([GroupObject(group.name, group.properties)])
-                for channel in group.channels():
-                    channel_data = channel.read_data(scaled=False)
-                    channel_properties = channel.properties
-                    if isinstance(channel_data, dict) and len(channel_data) == 1:
-                        scale_id, channel_data = next(iter(channel_data.items()))
-                        channel_properties = OrderedDict(channel_properties)
-                        channel_properties[
-                            "NI_Scale[%d]_Scale_Type" % scale_id] = "AdvancedAPI"
-                    new_file.write_segment([ChannelObject(
-                        group.name,
-                        channel.name,
-                        channel_data,
-                        channel_properties
-                    )])
+        with TdmsFile.open(source, raw_timestamps=True) as source_file:
+            with cls(destination, version=version, index_file=index_file) as new_file:
+                new_file.write_segment([RootObject(source_file.properties)])
+                for group in source_file.groups():
+                    new_file.write_segment([GroupObject(group.name, group.properties)])
+                    for channel in group.channels():
+                        if _channel_uses_streaming_write(channel):
+                            streamed_data = _StreamingChannelData(
+                                len(channel),
+                                channel._read_channel_data_chunks(),
+                                channel.data_type,
+                            )
+                            channel_object = _StreamingChannelObject(
+                                group.name,
+                                channel.name,
+                                OrderedDict(channel.properties),
+                                channel.data_type,
+                                streamed_data,
+                            )
+                        else:
+                            channel_object = _buffered_defragment_channel(channel)
+                        new_file.write_segment([channel_object])
 
     def __init__(self, file, mode='w', version=4712, index_file=False):
         """Initialise a new TDMS writer
@@ -106,7 +112,7 @@ class TdmsWriter(object):
             self._file_path = file
             if isinstance(index_file, bool):
                 if index_file:
-                    self._index_file_path = file + "_index"
+                    self._index_file_path = str(file) + "_index"
             else:
                 raise ValueError(
                     f"Invalid type, ``index_file`` can  only be ``False`` or ``True`` but is {type(index_file)}."
@@ -413,6 +419,76 @@ class ChannelObject(TdmsObject):
                 raise TypeError("Unsupported data type for channel data: %s" % np_dtype)
 
 
+class _StreamingChannelData(object):
+    """Raw channel chunks written while keeping only the current chunk in memory."""
+
+    def __init__(self, length, chunks, data_type):
+        self._length = length
+        self._chunks = chunks
+        self._data_type = data_type
+
+    def __len__(self):
+        return self._length
+
+    def write_to(self, file):
+        for chunk in self._chunks:
+            if chunk.data is not None:
+                self._write_data_chunk(file, chunk.data)
+            elif chunk.scaler_data is not None:
+                raise ValueError("Streaming defragmentation does not support DAQmx scaler data")
+
+    def _write_data_chunk(self, file, data):
+        if self._data_type is TimeStamp:
+            if isinstance(data, TimestampArray):
+                packed = np.empty(
+                    data.shape,
+                    dtype=np.dtype([
+                        ("second_fractions", "<u8"),
+                        ("seconds", "<i8"),
+                    ]),
+                )
+                packed["second_fractions"] = data["second_fractions"]
+                packed["seconds"] = data["seconds"]
+                file.write(packed.tobytes())
+            else:
+                file.write(TimeStamp.to_array_bytes(data))
+        else:
+            to_file(file, data)
+
+
+class _StreamingChannelObject(TdmsObject):
+    def __init__(self, group, channel, properties, data_type, data):
+        self.group = group
+        self.channel = channel
+        self.properties = properties
+        self._data_type = data_type
+        self.data = data
+
+    @property
+    def has_data(self):
+        return self.data is not None
+
+    @property
+    def data_type(self):
+        return self._data_type
+
+
+def _channel_uses_streaming_write(channel):
+    if channel.scaler_data_types is not None:
+        return False
+    data_type = channel.data_type
+    return data_type is None or getattr(data_type, "size", None) is not None
+
+
+def _buffered_defragment_channel(channel):
+    channel_data = channel.read_data(scaled=False)
+    channel_properties = OrderedDict(channel.properties)
+    if isinstance(channel_data, dict) and len(channel_data) == 1:
+        scale_id, channel_data = next(iter(channel_data.items()))
+        channel_properties["NI_Scale[%d]_Scale_Type" % scale_id] = "AdvancedAPI"
+    return ChannelObject(channel.group_name, channel.name, channel_data, channel_properties)
+
+
 def read_properties_dict(properties_dict):
     if properties_dict is None:
         return {}
@@ -455,6 +531,10 @@ def to_int_property_value(value):
 
 
 def write_data(file, tdms_object):
+    data = tdms_object.data
+    if isinstance(data, _StreamingChannelData):
+        data.write_to(file)
+        return
     if tdms_object.data_type == TimeStamp:
         # Numpy's datetime format isn't compatible with TDMS,
         # so can't use data.tofile directly, but we can still avoid
