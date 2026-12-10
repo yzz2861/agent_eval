@@ -1,5 +1,6 @@
-# ruff: noqa: ANN001, ANN201
+# ruff: noqa: ANN001, ANN002, ANN003, ANN201, ANN202
 
+import hashlib
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,6 +8,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pytest
 from pydantic import ValidationError
+
 from pypcd4 import Encoding, MetaData, PointCloud
 from pypcd4.pointcloud2 import (
     builtin_interfaces__msg__Time,
@@ -869,6 +871,227 @@ def test_save_to_bytes_io():
     assert pc2.metadata.data == Encoding.BINARY
 
 
+class _NonSeekableBuffer(BytesIO):
+    """BytesIO with seeking disabled, modelling a forward-only local buffer."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seek_attempts = 0
+
+    def seek(self, *args: object, **kwargs: object) -> None:
+        self.seek_attempts += 1
+        raise OSError("seek is not allowed")
+
+    def seekable(self) -> bool:
+        return False
+
+    def truncate(self, *args: object, **kwargs: object) -> None:
+        raise OSError("truncate is not allowed")
+
+
+class _FailingBuffer(_NonSeekableBuffer):
+    """Raises after ``fail_after`` bytes, keeping the written prefix intact."""
+
+    def __init__(self, fail_after: int) -> None:
+        super().__init__()
+        self.fail_after = fail_after
+        self.accepted = 0
+
+    def write(self, data) -> int:
+        remaining = self.fail_after - self.accepted
+        if remaining <= 0:
+            raise OSError("simulated write failure")
+        count = min(len(data), remaining)
+        self.accepted += count
+        super().write(memoryview(data)[:count])
+        if count < len(data):
+            raise OSError("simulated write failure")
+        return count
+
+    def seekable(self) -> bool:
+        # A local pipe/serialization buffer may expose tell() while rejecting
+        # seek(); failure positions are still absolute stream offsets.
+        return True
+
+
+class _MaxWriteTrackingBuffer(_NonSeekableBuffer):
+    """Records the largest single write the serializer ever issues."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_write = 0
+
+    def write(self, data) -> int:
+        self.max_write = max(self.max_write, len(data))
+        return super().write(data)
+
+
+def _sample_point_clouds() -> list[PointCloud]:
+    rng = np.random.default_rng(0)
+    compressible = PointCloud.from_xyz_points(np.zeros((2000, 3), dtype=np.float32))
+    random_cloud = PointCloud.from_xyz_points(rng.random((2000, 3), dtype=np.float32))
+    tiny = PointCloud.from_xyz_points(rng.random((1, 3), dtype=np.float32))
+    medium = PointCloud.from_xyz_points(rng.random((500, 3), dtype=np.float32))
+    return [compressible, random_cloud, tiny, medium]
+
+
+def test_consecutive_saves_preserve_each_object_header_and_body():
+    clouds = _sample_point_clouds()
+
+    with TemporaryDirectory() as dirname:
+        path = Path(dirname) / "rolling.pcd"
+
+        # Rolling/append archive: each save must only touch the bytes after
+        # the current end of file.
+        with path.open("wb") as fp:
+            for cloud in clouds:
+                cloud.save(fp, Encoding.BINARY_COMPRESSED)
+
+        raw = path.read_bytes()
+        assert raw.count(b"DATA binary_compressed\n") >= 1
+        assert raw.count(b"DATA binary\n") >= 1
+        # Every DATA line must be a complete, known header -- a corrupted
+        # fallback would leave fragments such as "binary_compressed" without
+        # its DATA prefix.
+        data_lines = [line for line in raw.splitlines() if line.startswith(b"DATA ")]
+        assert set(data_lines) <= {b"DATA binary", b"DATA binary_compressed"}
+        assert len(data_lines) == len(clouds)
+
+        with path.open("rb") as fp:
+            for cloud in clouds:
+                loaded = PointCloud.from_fileobj(fp)
+                assert loaded.points == cloud.points
+                assert np.allclose(loaded.numpy(), cloud.numpy())
+
+
+def test_save_to_non_seekable_buffer_keeps_prefix_and_reads_back_sequentially():
+    clouds = _sample_point_clouds()
+    buffer = _NonSeekableBuffer()
+    prefix_digests = []
+    encodings = []
+
+    for cloud in clouds:
+        cloud.save(buffer, Encoding.BINARY_COMPRESSED)
+        prefix_digests.append(hashlib.sha256(buffer.getvalue()).digest())
+    assert buffer.seek_attempts == 0
+
+    # Re-serializing the same objects into a fresh stream must reproduce the
+    # exact completed prefix after every object.
+    replay = _NonSeekableBuffer()
+    for index, cloud in enumerate(clouds):
+        cloud.save(replay, Encoding.BINARY_COMPRESSED)
+        assert hashlib.sha256(replay.getvalue()).digest() == prefix_digests[index]
+    assert replay.seek_attempts == 0
+
+    # Forward-only reads of differently sized compressed/fallback objects.
+    BytesIO.seek(buffer, 0)  # rewind only for reading; saves above used no seek
+    for cloud in clouds:
+        loaded = PointCloud.from_fileobj(buffer)
+        encodings.append(loaded.metadata.data)
+        assert loaded.points == cloud.points
+        assert np.allclose(loaded.numpy(), cloud.numpy())
+
+    assert Encoding.BINARY_COMPRESSED in encodings
+    assert Encoding.BINARY in encodings
+
+
+def test_interrupted_write_reports_failure_position_and_keeps_prefix():
+    from pypcd4.pypcd4 import PointCloudWriteError
+
+    cloud = PointCloud.from_xyz_points(np.random.rand(1000, 3).astype(np.float32))
+    good = BytesIO()
+    cloud.save(good, Encoding.BINARY_COMPRESSED)
+    full_payload = good.getvalue()
+
+    fail_after = len(full_payload) // 2
+    data_index = full_payload.index(b"DATA ")
+    header_size = full_payload.index(b"\n", data_index) + 1
+    assert fail_after > header_size
+    failing = _FailingBuffer(fail_after)
+
+    with pytest.raises(PointCloudWriteError) as exc_info:
+        cloud.save(failing, Encoding.BINARY_COMPRESSED)
+
+    error = exc_info.value
+    assert error.stream_position == fail_after
+    body_size = len(full_payload) - header_size
+    assert error.bytes_total == body_size
+    assert failing.tell() == fail_after
+    assert failing.getvalue() == full_payload[:fail_after]
+    assert isinstance(error, OSError)
+
+    # After the interrupted object, the stream still accepts the next object.
+    failing.fail_after += len(full_payload)
+    cloud.save(failing, Encoding.BINARY)
+    recovered = failing.getvalue()
+    assert recovered[:fail_after] == full_payload[:fail_after]
+
+
+def test_interrupted_write_after_first_chunk_reports_object_relative_offset():
+    from pypcd4.pypcd4 import _WRITE_CHUNK_SIZE, PointCloudWriteError
+
+    points = (_WRITE_CHUNK_SIZE * 2) // 12 + 10
+    rng = np.random.default_rng(3)
+    cloud = PointCloud.from_xyz_points(rng.random((points, 3), dtype=np.float32))
+    good = BytesIO()
+    cloud.save(good, Encoding.BINARY)
+    payload = good.getvalue()
+    data_index = payload.index(b"DATA ")
+    header_size = payload.index(b"\n", data_index) + 1
+
+    fail_after = header_size + _WRITE_CHUNK_SIZE + 50
+    failing = _FailingBuffer(fail_after)
+
+    with pytest.raises(PointCloudWriteError) as exc_info:
+        cloud.save(failing, Encoding.BINARY)
+
+    error = exc_info.value
+    assert error.stream_position == fail_after
+    assert error.bytes_written == _WRITE_CHUNK_SIZE
+    assert failing.getvalue() == payload[:fail_after]
+
+
+def test_single_file_save_header_always_matches_its_body():
+    for cloud in _sample_point_clouds():
+        with TemporaryDirectory() as dirname:
+            path = Path(dirname) / "single.pcd"
+            cloud.save(path, Encoding.BINARY_COMPRESSED)
+
+            loaded = PointCloud.from_path(path)
+            header_line = next(
+                line for line in path.read_bytes().splitlines() if line.startswith(b"DATA ")
+            )
+            assert header_line == f"DATA {loaded.metadata.data.value}".encode()
+            assert np.allclose(loaded.numpy(), cloud.numpy())
+
+
+def test_peak_write_size_is_independent_of_archive_length():
+    from pypcd4.pypcd4 import _WRITE_CHUNK_SIZE
+
+    rng = np.random.default_rng(1)
+    buffer = _MaxWriteTrackingBuffer()
+    observed_maxima = []
+
+    for points in (50, 5_000, 20_000, 50_000, 200_000):
+        cloud = PointCloud.from_xyz_points(rng.random((points, 3), dtype=np.float32))
+        cloud.save(buffer, Encoding.BINARY_COMPRESSED)
+        observed_maxima.append(buffer.max_write)
+    assert buffer.seek_attempts == 0
+
+    # Every individual write stays within one chunk; the peak does not grow as
+    # more objects accumulate in the same archive.
+    assert max(observed_maxima) <= _WRITE_CHUNK_SIZE
+    assert observed_maxima[0] <= _WRITE_CHUNK_SIZE
+
+    # All objects remain readable, including the ones that fell back to binary.
+    BytesIO.seek(buffer, 0)
+    loaded_count = 0
+    while buffer.tell() < len(buffer.getvalue()):
+        PointCloud.from_fileobj(buffer)
+        loaded_count += 1
+    assert loaded_count == 5
+
+
 def test_pointcloud_concatenation():
     in_points = np.random.randint(0, 1000, (100, 3))
     fields = ("x", "y", "z")
@@ -1120,6 +1343,7 @@ def test_pointcloud_tomsg():
     assert pc2.fields == pc.fields
     assert pc2.types == pc.types
     assert pc2.points == pc.points
+
 
 def test_list_pointcloud():
     in_points = np.random.randint(0, 1000, (100, 3))

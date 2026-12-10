@@ -5,7 +5,6 @@ import re
 import string
 import struct
 from enum import Enum
-from io import BufferedReader
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, List, Literal, Optional, Sequence, Tuple, Union, cast
 
@@ -63,6 +62,58 @@ PCD_TYPE_TO_NUMPY_TYPE: dict[
 }
 
 HEADER_PATTERN = re.compile(r"(\w+)\s+([\w\s\.\-?\d+\.?\d*]+)")
+
+# Body payloads are streamed to the destination in chunks of this size, so a
+# write in progress never has to hold more than one object's payload plus this
+# chunk at once, regardless of how many objects were written before it.
+_WRITE_CHUNK_SIZE = 1024 * 1024
+
+
+class PointCloudWriteError(OSError):
+    """Raised when a PCD write is interrupted before the whole object is stored.
+
+    The stream is never rewound on failure, so ``bytes_written`` and the
+    stream's own position point at where the write stopped. Everything written
+    up to that offset -- including any earlier objects in an append-only or
+    rolling archive -- stays byte-for-byte intact.
+    """
+
+    def __init__(
+        self,
+        bytes_written: int,
+        bytes_total: int,
+        stream_position: Optional[int] = None,
+    ) -> None:
+        self.bytes_written = bytes_written
+        self.bytes_total = bytes_total
+        self.stream_position = stream_position if stream_position is not None else bytes_written
+        super().__init__(f"PCD write failed after {bytes_written} of {bytes_total} bytes")
+
+
+def _write_all(fp: BinaryIO, data: bytes) -> None:
+    """Write all of ``data`` to ``fp`` without seeking or buffering it twice.
+
+    A partial write or a raised ``OSError`` is reported as a
+    ``PointCloudWriteError`` carrying the exact offset where the write stopped.
+    """
+
+    view = memoryview(data)
+    total = len(view)
+    start = fp.tell() if fp.seekable() else None
+    written = 0
+
+    try:
+        while written < total:
+            chunk = view[written : written + _WRITE_CHUNK_SIZE]
+            count = fp.write(chunk)
+            if count is None:
+                continue
+            if count <= 0:
+                raise OSError("stream accepted zero bytes")
+            written += count
+    except OSError as exc:
+        stream_position = fp.tell() if start is not None else written
+        raise PointCloudWriteError(written, total, stream_position) from exc
 
 
 class Encoding(str, Enum):
@@ -211,7 +262,7 @@ def _validate_metadata(data: dict) -> MetaData:
         return MetaData.parse_obj(data)
 
 
-def _parse_pc_data(fp: BufferedReader, metadata: MetaData) -> npt.NDArray:
+def _parse_pc_data(fp: BinaryIO, metadata: MetaData) -> npt.NDArray:
     dtype = metadata.build_dtype()
 
     if metadata.points > 0:
@@ -257,7 +308,7 @@ class PointCloud:
         self.pc_data = pc_data
 
     @staticmethod
-    def from_fileobj(fp: BufferedReader) -> PointCloud:
+    def from_fileobj(fp: BinaryIO) -> PointCloud:
         lines: List[str] = []
         for bline in fp:
             if (line := bline.decode(encoding="utf-8").strip()).startswith("#") or not line:
@@ -270,8 +321,6 @@ class PointCloud:
 
         metadata = MetaData.parse_header(lines)
         pc_data = _parse_pc_data(fp, metadata)
-
-        fp.seek(0)
 
         return PointCloud(metadata, pc_data)
 
@@ -945,34 +994,39 @@ class PointCloud:
 
         np.savetxt(fp, self.pc_data, format)
 
-    def _save_as_binary(self, fp: BinaryIO) -> None:
-        """Saves point cloud to a file as a binary
+    def _build_binary_body(self) -> Tuple[Encoding, bytes]:
+        """Builds the body written after the DATA header line.
 
-        Args:
-            path (PathLike): Path to the file
+        The compression decision is made on this object's payload alone,
+        before the header is emitted. When LZF does not shrink the payload the
+        returned encoding is plain ``BINARY`` and no compression header bytes
+        are produced, so the DATA header and the body always describe the same
+        layout. Nothing here touches the output stream, which keeps a fallback
+        from ever rewinding or overwriting an earlier object.
         """
 
-        fp.write(self.pc_data.tobytes())
+        field_names = _dtype_names(self.pc_data.dtype)
 
-    def _save_as_binary_compressed(self, fp: BinaryIO) -> None:
-        """Saves point cloud to a file as a binary compressed
-
-        Args:
-            fp (BinaryIO): io buffer.
-        """
-
+        # PCD's binary_compressed layout stores every field as one contiguous
+        # run of bytes (field-of-struct -> struct-of-field), which is how
+        # _parse_pc_data reconstructs it on read. pc_data.tobytes() would keep
+        # the point-interleaved layout and corrupt every multi-field cloud.
         uncompressed = b"".join(
-            np.ascontiguousarray(self.pc_data[field]).tobytes()
-            for field in _dtype_names(self.pc_data.dtype)
+            np.ascontiguousarray(self.pc_data[field]).tobytes() for field in field_names
         )
+        compressed = lzf.compress(uncompressed)
 
-        if (compressed := lzf.compress(uncompressed)) is None:
-            fp.seek(0)
-            self.save(fp, encoding=Encoding.BINARY)
-            return
+        if compressed is None or len(compressed) >= len(uncompressed):
+            # Plain BINARY uses the point-interleaved structured layout that
+            # _parse_pc_data reads with np.frombuffer. The deinterleaved
+            # `uncompressed` buffer is only valid together with LZF framing,
+            # so it must never be written under a DATA binary header.
+            return Encoding.BINARY, self.pc_data.tobytes()
 
-        fp.write(struct.pack("II", len(compressed), len(uncompressed)))
-        fp.write(compressed)
+        return (
+            Encoding.BINARY_COMPRESSED,
+            struct.pack("II", len(compressed), len(uncompressed)) + compressed,
+        )
 
     def save(self, fp: Union[PathLike, BinaryIO], encoding: Encoding = Encoding.BINARY) -> None:
         """Saves point cloud to a file
@@ -980,6 +1034,12 @@ class PointCloud:
         Args:
             fp (Union[PathLike, BinaryIO]): Path to the file or io buffer.
             encoding (Encoding, optional): Encoding to use. Defaults to Encoding.BINARY_COMPRESSED.
+
+        Raises:
+            PointCloudWriteError: If the stream cannot accept the full object.
+                The error reports how many bytes were written before the
+                failure; the stream is not rewound and earlier bytes remain
+                readable.
         """
 
         is_open = False
@@ -991,18 +1051,27 @@ class PointCloud:
             is_open = True
 
         try:
-            header = self.metadata.compose_header(data=encoding).encode()
-            fp.write(header)
+            body: Optional[bytes] = None
+            if encoding == Encoding.ASCII or self.metadata.points < 1:
+                actual_encoding = encoding
+            elif encoding == Encoding.BINARY:
+                actual_encoding = Encoding.BINARY
+                body = self.pc_data.tobytes()
+            else:
+                # Decide per object, before writing the header: a payload that
+                # LZF cannot shrink is stored as plain binary with a matching
+                # DATA binary header instead of a stale compressed header.
+                actual_encoding, body = self._build_binary_body()
+
+            _write_all(fp, self.metadata.compose_header(data=actual_encoding).encode())
 
             if self.metadata.points < 1:
                 return
 
             if encoding == Encoding.ASCII:
                 self._save_as_ascii(fp)
-            elif encoding == Encoding.BINARY:
-                self._save_as_binary(fp)
             else:
-                self._save_as_binary_compressed(fp)
+                _write_all(fp, body)
         finally:
             if is_open:
                 fp.close()
