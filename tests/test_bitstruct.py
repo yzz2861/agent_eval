@@ -763,6 +763,88 @@ class BitStructTest(unittest.TestCase):
             self.assertEqual(pack(fmt, value), packed)
             self.assertEqual(unpack(fmt, packed), (value, ))
 
+    def test_unpack_strict_padding(self):
+        """Strict unpacking reports the first invalid reserved bit.
+
+        """
+
+        for fmt in ('p12', '<p12'):
+            with self.assertRaises(bitstruct.PaddingError) as cm:
+                unpack(fmt, b'\x00\x10', strict=True)
+
+            self.assertEqual(cm.exception.bit_offset, 11)
+            self.assertEqual(cm.exception.byte_offset, 1)
+            self.assertEqual(cm.exception.bit_index, 3)
+            self.assertEqual(cm.exception.field_offset, 0)
+            self.assertEqual(cm.exception.offset_in_field, 11)
+            self.assertEqual(cm.exception.expected, 0)
+            self.assertEqual(cm.exception.actual, 1)
+
+        with self.assertRaises(bitstruct.PaddingError) as cm:
+            unpack('P12', b'\xff\xef', strict=True)
+
+        self.assertEqual(cm.exception.bit_offset, 11)
+        self.assertEqual(cm.exception.expected, 1)
+        self.assertEqual(cm.exception.actual, 0)
+
+        # Valid padding and non-strict unpacking are unchanged.
+        fmt = 'u5p3u17'
+        packed = pack(fmt, 0x12, 0x1234)
+        self.assertEqual(unpack(fmt, packed, strict=True),
+                         unpack(fmt, packed))
+
+        # One padding bits are also valid in strict mode.
+        self.assertEqual(unpack('P8', b'\xff', strict=True), ())
+
+    def test_unpack_strict_padding_offset(self):
+        """Strict padding positions include the unpack start offset.
+
+        """
+
+        fmt = 'u5p12u3'
+
+        for offset in (0, 3, 7, 11):
+            packed = bytearray(6)
+            pack_into(fmt, packed, offset, 1, 2)
+            bit_offset = offset + 5 + 3
+            packed[bit_offset // 8] |= 1 << (7 - bit_offset % 8)
+
+            with self.assertRaises(bitstruct.PaddingError) as cm:
+                unpack_from(fmt, packed, offset, strict=True)
+
+            self.assertEqual(cm.exception.bit_offset, bit_offset)
+            self.assertEqual(cm.exception.relative_offset, 8)
+            self.assertEqual(cm.exception.field_offset, offset + 5)
+
+    def test_unpack_strict_padding_truncated(self):
+        """Truncated strict unpacking does not inspect later fields.
+
+        """
+
+        fmt = 'u8p8u8p8u8'
+        packed = pack(fmt, 1, 2, 3)
+
+        # The first reserved field is complete, the following fields
+        # are not, and must not be consumed or validated.
+        self.assertEqual(unpack(fmt,
+                                packed[:2],
+                                allow_truncated=True,
+                                strict=True), (1, ))
+
+        # The full frame is still processed in normal mode.
+        self.assertEqual(unpack(fmt, packed, strict=True), (1, 2, 3))
+
+    def test_unpack_dict_strict_padding(self):
+        """Dictionary unpacking supports strict padding checks.
+
+        """
+
+        with self.assertRaises(bitstruct.PaddingError):
+            unpack_dict('u4p4', ['value'], b'\x01', strict=True)
+
+        self.assertEqual(unpack_dict('u4p4', ['value'], b'\x10'),
+                         {'value': 1})
+
 
 if __name__ == '__main__':
     unittest.main()

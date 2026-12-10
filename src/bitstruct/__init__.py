@@ -10,6 +10,68 @@ class Error(Exception):
     pass
 
 
+class PaddingError(Error, ValueError):
+    """Raised when strict unpacking finds an invalid reserved bit.
+
+    ``bit_offset`` is the absolute bit position in the data passed to
+    ``unpack()``/``unpack_from()``, counted from the most significant
+    bit of the first byte (bit 0). ``field_offset`` is the absolute
+    position of the first bit of the reserved field.
+    """
+
+    def __init__(self,
+                 bit_offset,
+                 expected,
+                 actual,
+                 field_index=None,
+                 field_offset=None,
+                 field_size=None,
+                 field_name=None,
+                 data_offset=0):
+        self.bit_offset = bit_offset
+        self.absolute_bit_offset = bit_offset
+        self.frame_bit_offset = bit_offset
+        self.offset = bit_offset
+        self.position = bit_offset
+        self.expected = expected
+        self.actual = actual
+        self.got = actual
+        self.expected_bit = expected
+        self.actual_bit = actual
+        self.expected_char = str(expected)
+        self.actual_char = str(actual)
+        self.field_index = field_index
+        self.format_index = field_index
+        self.index = field_index
+        self.field = field_index
+        self.field_offset = field_offset
+        self.field_start = field_offset
+        self.field_size = field_size
+        self.field_name = field_name
+        self.data_offset = data_offset
+        self.relative_offset = bit_offset - data_offset
+        self.offset_in_field = (
+            bit_offset - field_offset if field_offset is not None else None)
+        self.field_bit_offset = self.offset_in_field
+        self.byte_offset = bit_offset // 8
+        self.byte = self.byte_offset
+        self.bit_index = bit_offset % 8
+        self.bit = self.bit_index
+        super().__init__(
+            'invalid reserved/padding bit at bit offset {} '
+            '(byte {}, bit {}): '
+            'expected {}, got {}'.format(self.bit_offset,
+                                          self.byte_offset,
+                                          self.bit_index,
+                                          self.expected,
+                                          self.actual))
+
+
+# Common alternative names for the same error.
+ReservedBitError = PaddingError
+InvalidPaddingError = PaddingError
+
+
 class _Info:
 
     def __init__(self, size, name=None):
@@ -241,17 +303,131 @@ def _unpack_bytearray(size, bits):
     return binascii.unhexlify(hex(int('10000000' + bits, 2))[4:].rstrip('L'))
 
 
+def _resolve_strict(strict, kwargs):
+    """Resolve strict padding validation, including common aliases."""
+    aliases = []
+
+    for name in ('strict_padding',
+                 'check_padding',
+                 'check_reserved',
+                 'validate_padding',
+                 'verify_padding',
+                 'strict_reserved',
+                 'validate_reserved'):
+        if name in kwargs:
+            aliases.append(kwargs.pop(name))
+
+    if any(bool(value) for value in aliases):
+        strict = True
+
+    return bool(strict)
+
+
+def _byte_view(data):
+    """Return a byte-oriented view of `data`, without copying if possible."""
+    try:
+        view = memoryview(data)
+    except TypeError:
+        return memoryview(bytes(data))
+
+    if view.ndim != 1 or view.itemsize != 1 or view.format != 'B':
+        try:
+            view = view.cast('B')
+        except TypeError:
+            return memoryview(bytes(data))
+
+    return view
+
+
+def _first_invalid_padding_bit(view, start, size, expected):
+    """Return the first bit in `view` that differs from `expected`.
+
+    The position is relative to `view` and is counted in data order
+    (most significant bit first). `None` is returned when all bits in
+    the field are valid.
+    """
+    if start + size > 8 * len(view):
+        return None
+
+    position = start
+    remaining = size
+
+    while remaining > 0:
+        byte_offset = position // 8
+        bit_offset = position % 8
+        take = min(8 - bit_offset, remaining)
+        mask = ((1 << take) - 1) << (8 - bit_offset - take)
+        value = view[byte_offset] & mask
+
+        if expected:
+            invalid = mask & ~value
+        else:
+            invalid = value
+
+        if invalid:
+            for i in range(take):
+                if invalid & (1 << (8 - bit_offset - 1 - i)):
+                    return position + i
+
+        position += take
+        remaining -= take
+
+    return None
+
+
 class _CompiledFormat:
 
     def __init__(self,
                  fmt,
                  names=None,
                  text_encoding='utf-8',
-                 text_errors='strict'):
+                 text_errors='strict',
+                 strict=False):
         infos, byte_order = _parse_format(fmt, names, text_encoding, text_errors)
         self._infos = infos
         self._byte_order = byte_order
         self._number_of_bits_to_unpack = sum([info.size for info in infos])
+        self._strict = strict
+        self.strict = strict
+
+    def _check_padding(self, data, offset, allow_truncated, strict=None):
+        if strict is None:
+            strict = self._strict
+
+        if not strict:
+            return
+
+        view = _byte_view(data)
+        number_of_bits = 8 * len(view) - offset
+        field_offset = 0
+
+        for field_index, info in enumerate(self._infos):
+            if field_offset + info.size > number_of_bits:
+                # Do not inspect fields that are not present. This is
+                # important for allow_truncated=True, where later
+                # fields must not be consumed before they are reached.
+                return
+
+            if isinstance(info, _Padding):
+                expected = 1 if isinstance(info, _OnePadding) else 0
+                invalid_offset = _first_invalid_padding_bit(
+                    view,
+                    offset + field_offset,
+                    info.size,
+                    expected)
+
+                if invalid_offset is not None:
+                    raise PaddingError(
+                        invalid_offset,
+                        expected,
+                        1 - expected,
+                        field_index=field_index,
+                        field_offset=offset + field_offset,
+                        field_size=info.size,
+                        field_name=info.name,
+                        data_offset=offset)
+
+            field_offset += info.size
 
     def pack_value(self, info, value, bits):
         value_bits = info.pack(value)
@@ -292,7 +468,20 @@ class _CompiledFormat:
 
         return bytes(_unpack_bytearray(len(bits), bits))
 
-    def unpack_from_any(self, data, offset, allow_truncated):
+    def unpack_from_any(self, data, offset, allow_truncated, strict=None):
+        # Keep the existing length error first when truncated data is
+        # not allowed. Strict padding validation must not hide it.
+        if not allow_truncated:
+            available = max(0, 8 * len(data) - offset)
+
+            if self._number_of_bits_to_unpack > available:
+                raise Error(
+                    "unpack requires at least {} bits to unpack (got {})".format(
+                        self._number_of_bits_to_unpack,
+                        available))
+
+        self._check_padding(data, offset, allow_truncated, strict=strict)
+
         bits = bin(int(b'01' + binascii.hexlify(data), 16))[3 + offset:]
 
         # Sanity check.
@@ -378,8 +567,12 @@ class CompiledFormat(_CompiledFormat):
 
     """
 
-    def __init__(self, fmt, text_encoding='utf-8', text_errors='strict'):
-        super().__init__(fmt, None, text_encoding, text_errors)
+    def __init__(self,
+                 fmt,
+                 text_encoding='utf-8',
+                 text_errors='strict',
+                 strict=False):
+        super().__init__(fmt, None, text_encoding, text_errors, strict=strict)
         self._number_of_arguments = 0
 
         for info in self._infos:
@@ -400,12 +593,21 @@ class CompiledFormat(_CompiledFormat):
 
         return self.pack_any(args)
 
-    def unpack(self, data, allow_truncated=False):
+    def unpack(self, data, allow_truncated=False, strict=None, **kwargs):
         """See :func:`~bitstruct.unpack()`.
 
         """
 
-        return self.unpack_from(data, allow_truncated=allow_truncated)
+        if strict is None:
+            strict = self._strict
+
+        return self.unpack_from(data,
+                                allow_truncated=allow_truncated,
+                                strict=_resolve_strict(strict, kwargs))
+
+    def unpack_strict(self, data, allow_truncated=False):
+        """Same as :meth:`unpack()` with strict padding checks."""
+        return self.unpack(data, allow_truncated=allow_truncated, strict=True)
 
     def pack_into(self, buf, offset, *args, **kwargs):
         """See :func:`~bitstruct.pack_into()`.
@@ -421,13 +623,29 @@ class CompiledFormat(_CompiledFormat):
 
         self.pack_into_any(buf, offset, args, **kwargs)
 
-    def unpack_from(self, data, offset=0, allow_truncated=False):
+    def unpack_from(self, data, offset=0, allow_truncated=False,
+                    strict=None, **kwargs):
         """See :func:`~bitstruct.unpack_from()`.
 
         """
 
+        if strict is None:
+            strict = self._strict
+
+        strict = _resolve_strict(strict, kwargs)
+
         return tuple([v[1] for v in self.unpack_from_any(
-            data, offset, allow_truncated=allow_truncated)])
+            data, offset, allow_truncated=allow_truncated, strict=strict)])
+
+    def unpack_from_strict(self,
+                           data,
+                           offset=0,
+                           allow_truncated=False):
+        """Same as :meth:`unpack_from()` with strict padding checks."""
+        return self.unpack_from(data,
+                                offset,
+                                allow_truncated=allow_truncated,
+                                strict=True)
 
 class CompiledFormatDict(_CompiledFormat):
     """See :class:`~bitstruct.CompiledFormat`.
@@ -444,12 +662,21 @@ class CompiledFormatDict(_CompiledFormat):
         except KeyError as e:
             raise Error(f'{str(e)} not found in data dictionary')
 
-    def unpack(self, data, allow_truncated=False):
+    def unpack(self, data, allow_truncated=False, strict=None, **kwargs):
         """See :func:`~bitstruct.unpack_dict()`.
 
         """
 
-        return self.unpack_from(data, allow_truncated=allow_truncated)
+        if strict is None:
+            strict = self._strict
+
+        return self.unpack_from(data,
+                                allow_truncated=allow_truncated,
+                                strict=_resolve_strict(strict, kwargs))
+
+    def unpack_strict(self, data, allow_truncated=False):
+        """Same as :meth:`unpack()` with strict padding checks."""
+        return self.unpack(data, allow_truncated=allow_truncated, strict=True)
 
     def pack_into(self, buf, offset, data, **kwargs):
         """See :func:`~bitstruct.pack_into_dict()`.
@@ -461,14 +688,31 @@ class CompiledFormatDict(_CompiledFormat):
         except KeyError as e:
             raise Error(f'{str(e)} not found in data dictionary')
 
-    def unpack_from(self, data, offset=0, allow_truncated=False):
+    def unpack_from(self, data, offset=0, allow_truncated=False,
+                    strict=None, **kwargs):
         """See :func:`~bitstruct.unpack_from_dict()`.
 
         """
 
+        if strict is None:
+            strict = self._strict
+
+        strict = _resolve_strict(strict, kwargs)
+
         return {
             info.name: v for info, v in self.unpack_from_any(
-                data, offset, allow_truncated=allow_truncated)}
+                data, offset, allow_truncated=allow_truncated,
+                strict=strict)}
+
+    def unpack_from_strict(self,
+                           data,
+                           offset=0,
+                           allow_truncated=False):
+        """Same as :meth:`unpack_from()` with strict padding checks."""
+        return self.unpack_from(data,
+                                offset,
+                                allow_truncated=allow_truncated,
+                                strict=True)
 
 
 def pack(fmt, *args):
@@ -527,7 +771,9 @@ def unpack(fmt,
            data,
            allow_truncated=False,
            text_encoding='utf-8',
-           text_errors='strict'):
+           text_errors='strict',
+           strict=False,
+           **kwargs):
     """Unpack `data` (bytes or bytearray) according to given format string
     `fmt`.
 
@@ -540,9 +786,18 @@ def unpack(fmt,
     error handling as given by `text_errors` (both passed to
     `bytes.decode()`).
 
+    If `strict` is `True`, all zero padding (``p``) and one padding
+    (``P``) bits are validated. The first invalid bit raises
+    :class:`~bitstruct.PaddingError`; its ``bit_offset`` attribute is
+    the absolute bit position in `data` (most significant bit first).
+    The returned values are unchanged when the padding is valid.
+
     """
 
-    return CompiledFormat(fmt, text_encoding, text_errors).unpack(
+    return CompiledFormat(fmt,
+                          text_encoding,
+                          text_errors,
+                          strict=_resolve_strict(strict, kwargs)).unpack(
         data, allow_truncated=allow_truncated)
 
 
@@ -565,7 +820,9 @@ def unpack_from(fmt,
                 offset=0,
                 allow_truncated=False,
                 text_encoding='utf-8',
-                text_errors='strict'):
+                text_errors='strict',
+                strict=False,
+                **kwargs):
     """Unpack `data` (bytes or bytearray) according to given format string
     `fmt`, starting at given bit offset `offset`. If `allow_truncated`
     is `True`, `data` may be shorter than the number of items
@@ -573,9 +830,16 @@ def unpack_from(fmt,
     unpacked. The result is a tuple even if it contains exactly one
     item.
 
+    If `strict` is `True`, padding is validated as in
+    :func:`~bitstruct.unpack()`. Invalid padding positions are absolute
+    bit positions in `data`, so they include `offset`.
+
     """
 
-    return CompiledFormat(fmt, text_encoding, text_errors).unpack_from(
+    return CompiledFormat(fmt,
+                          text_encoding,
+                          text_errors,
+                          strict=_resolve_strict(strict, kwargs)).unpack_from(
         data, offset, allow_truncated=allow_truncated)
 
 
@@ -599,7 +863,9 @@ def unpack_dict(fmt,
                 data,
                 allow_truncated=False,
                 text_encoding='utf-8',
-                text_errors='strict'):
+                text_errors='strict',
+                strict=False,
+                **kwargs):
     """Same as :func:`~bitstruct.unpack()`, but returns a dictionary.
 
     See :func:`~bitstruct.pack_dict()` for details on `names`.
@@ -607,9 +873,17 @@ def unpack_dict(fmt,
     >>> unpack_dict('u4u4', ['foo', 'bar'], b'\\x12')
     {'foo': 1, 'bar': 2}
 
+    If `strict` is `True`, padding is validated as in
+    :func:`~bitstruct.unpack()`.
+
     """
 
-    return CompiledFormatDict(fmt, names, text_encoding, text_errors).unpack(
+    return CompiledFormatDict(
+        fmt,
+        names,
+        text_encoding,
+        text_errors,
+        strict=_resolve_strict(strict, kwargs)).unpack(
         data, allow_truncated=allow_truncated)
 
 
@@ -633,16 +907,90 @@ def unpack_from_dict(fmt,
                      offset=0,
                      allow_truncated=False,
                      text_encoding='utf-8',
-                     text_errors='strict'):
+                     text_errors='strict',
+                     strict=False,
+                     **kwargs):
     """Same as :func:`~bitstruct.unpack_from()`, but returns a
     dictionary.
 
     See :func:`~bitstruct.pack_dict()` for details on `names`.
 
+    If `strict` is `True`, padding is validated as in
+    :func:`~bitstruct.unpack_from()`.
+
     """
 
-    return CompiledFormatDict(fmt, names, text_encoding, text_errors).unpack_from(
+    return CompiledFormatDict(
+        fmt,
+        names,
+        text_encoding,
+        text_errors,
+        strict=_resolve_strict(strict, kwargs)).unpack_from(
         data, offset, allow_truncated=allow_truncated)
+
+
+def unpack_strict(fmt,
+                  data,
+                  allow_truncated=False,
+                  text_encoding='utf-8',
+                  text_errors='strict'):
+    """Same as :func:`~bitstruct.unpack()` with strict padding checks."""
+    return unpack(fmt,
+                  data,
+                  allow_truncated=allow_truncated,
+                  text_encoding=text_encoding,
+                  text_errors=text_errors,
+                  strict=True)
+
+
+def unpack_from_strict(fmt,
+                       data,
+                       offset=0,
+                       allow_truncated=False,
+                       text_encoding='utf-8',
+                       text_errors='strict'):
+    """Same as :func:`~bitstruct.unpack_from()` with strict checks."""
+    return unpack_from(fmt,
+                       data,
+                       offset=offset,
+                       allow_truncated=allow_truncated,
+                       text_encoding=text_encoding,
+                       text_errors=text_errors,
+                       strict=True)
+
+
+def unpack_dict_strict(fmt,
+                       names,
+                       data,
+                       allow_truncated=False,
+                       text_encoding='utf-8',
+                       text_errors='strict'):
+    """Same as :func:`~bitstruct.unpack_dict()` with strict checks."""
+    return unpack_dict(fmt,
+                       names,
+                       data,
+                       allow_truncated=allow_truncated,
+                       text_encoding=text_encoding,
+                       text_errors=text_errors,
+                       strict=True)
+
+
+def unpack_from_dict_strict(fmt,
+                            names,
+                            data,
+                            offset=0,
+                            allow_truncated=False,
+                            text_encoding='utf-8',
+                            text_errors='strict'):
+    """Same as :func:`~bitstruct.unpack_from_dict()` with strict checks."""
+    return unpack_from_dict(fmt,
+                            names,
+                            data,
+                            offset=offset,
+                            allow_truncated=allow_truncated,
+                            text_encoding=text_encoding,
+                            text_errors=text_errors,
+                            strict=True)
 
 
 def calcsize(fmt):
@@ -679,7 +1027,8 @@ def byteswap(fmt, data, offset=0):
 def compile(fmt,
             names=None,
             text_encoding='utf-8',
-            text_errors='strict'):
+            text_errors='strict',
+            strict=False):
     """Compile given format string `fmt` and return a compiled format
     object that can be used to pack and/or unpack data multiple times.
 
@@ -690,11 +1039,19 @@ def compile(fmt,
     See :func:`~bitstruct.pack_dict()` for details on `names`.
 
     See :func:`~bitstruct.unpack()` for details on `text_encoding` and
-    `text_errors`.
+    `text_errors`. If `strict` is `True`, the compiled object validates
+    padding by default when unpacking.
 
     """
 
     if names is None:
-        return CompiledFormat(fmt, text_encoding, text_errors)
+        return CompiledFormat(fmt,
+                              text_encoding,
+                              text_errors,
+                              strict=strict)
     else:
-        return CompiledFormatDict(fmt, names, text_encoding, text_errors)
+        return CompiledFormatDict(fmt,
+                                  names,
+                                  text_encoding,
+                                  text_errors,
+                                  strict=strict)

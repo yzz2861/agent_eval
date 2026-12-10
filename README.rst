@@ -153,6 +153,22 @@ An example of `unpacking`_ values from a hexstring and a binary file:
     >>> from binascii import unhexlify
     >>> unpack('s17s13r24', unhexlify('0123456789abcdef'))
     (582, -3751, b'\xe2j\xf3')
+
+Reserved `padding`_ fields can be validated while unpacking by passing
+``strict=True``. The first invalid bit raises a ``PaddingError`` whose
+``bit_offset`` is the absolute position of the bad bit in the data:
+
+.. code-block:: python
+
+    >>> from bitstruct import *
+    >>> unpack('u5p3u8', b'\xa9\x5a', strict=True)
+    Traceback (most recent call last):
+        ...
+    bitstruct.PaddingError: invalid reserved/padding bit at bit offset 7 ...
+
+Valid padding returns the same values as a normal unpack, and
+``allow_truncated=True`` only validates fields that are completely
+available.
     >>> with open("test.bin", "rb") as fin:
     ...     unpack('s17s13r24', fin.read(8))
     ...
@@ -211,6 +227,8 @@ Contributing
 .. _pack: http://bitstruct.readthedocs.io/en/latest/#bitstruct.CompiledFormat.pack
 
 .. _unpack: http://bitstruct.readthedocs.io/en/latest/#bitstruct.CompiledFormat.unpack
+
+.. _padding: http://bitstruct.readthedocs.io/en/latest/#bitstruct.pack
 
 .. _pack into: http://bitstruct.readthedocs.io/en/latest/#bitstruct.pack_into
 
