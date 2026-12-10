@@ -14,20 +14,27 @@ NIfTI1 format defined at http://nifti.nimh.nih.gov/nifti-1/
 from __future__ import annotations
 
 import json
+import os
 import typing as ty
 import warnings
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from io import BytesIO
 
 import numpy as np
 import numpy.linalg as npl
 
-from . import analyze  # module import
+from . import (
+    analyze,  # module import
+    openers,
+)
 from ._typing import Self, TypeVar
-from .arrayproxy import get_obj_dtype
+from .arrayproxy import ArrayProxy, get_obj_dtype
 from .batteryrunners import Report
 from .casting import have_binary128
 from .deprecated import alert_future_error
 from .filebasedimages import ImageFileError, SerializableImage
+from .fileholders import FileHolder
 from .optpkg import optional_package
 from .orientations import inv_ornt_aff
 from .quaternions import fillpositive, mat2quat, quat2mat
@@ -677,6 +684,417 @@ extension_codes = Recoder(
 )
 
 
+@dataclass
+class Nifti1ExtensionRecord:
+    """Bounded description of one NIfTI-1 extension record.
+
+    ``status`` is one of ``'ok'``, ``'unknown'``, ``'overrun'`` or
+    ``'invalid'``.  Unknown extension codes are structurally valid; the status
+    records that their contents cannot be interpreted by nibabel.  An overrun
+    record is truncated at the independently supplied extension boundary.
+    """
+
+    index: int
+    offset: int
+    esize: int
+    ecode: int
+    status: str
+    payload: bytes = b''
+    raw: bytes = b''
+    actual_end: int = 0
+    claimed_end: int = 0
+    extension_start: int = 352
+    extension_end: int = 352
+    reason: str = ''
+    _extension: NiftiExtension | None = field(default=None, repr=False)
+
+    @property
+    def code(self) -> int:
+        return self.ecode
+
+    @property
+    def label(self) -> str | None:
+        try:
+            return extension_codes.label[self.ecode]
+        except KeyError:
+            return None
+
+    @property
+    def raw_payload(self) -> bytes:
+        return self.payload
+
+    @property
+    def evidence(self) -> bytes:
+        return self.raw
+
+    @property
+    def start(self) -> int:
+        return self.offset
+
+    @property
+    def byte_offset(self) -> int:
+        return self.offset
+
+    @property
+    def position(self) -> int:
+        return self.offset
+
+    @property
+    def relative_offset(self) -> int:
+        return self.offset - self.extension_start
+
+    @property
+    def extension_offset(self) -> int:
+        return self.relative_offset
+
+    @property
+    def end(self) -> int:
+        return self.actual_end
+
+    @property
+    def size(self) -> int:
+        return self.esize
+
+    @property
+    def claimed_size(self) -> int:
+        return self.esize
+
+    @property
+    def declared_size(self) -> int:
+        return self.esize
+
+    @property
+    def actual_size(self) -> int:
+        return self.actual_end - self.offset
+
+    @property
+    def payload_size(self) -> int:
+        return len(self.payload)
+
+    @property
+    def valid(self) -> bool:
+        return self.status in ('ok', 'unknown')
+
+    @property
+    def is_valid(self) -> bool:
+        return self.valid
+
+    @property
+    def unknown(self) -> bool:
+        return self.status == 'unknown'
+
+    @property
+    def is_unknown(self) -> bool:
+        return self.unknown
+
+    @property
+    def overrun(self) -> bool:
+        return self.status == 'overrun'
+
+    @property
+    def is_overrun(self) -> bool:
+        return self.overrun
+
+    @property
+    def problem(self) -> bool:
+        return self.status in ('overrun', 'invalid')
+
+    @property
+    def is_problem(self) -> bool:
+        return self.problem
+
+    @property
+    def missing(self) -> int:
+        return max(self.claimed_end - self.actual_end, 0)
+
+    @property
+    def overrun_by(self) -> int:
+        return max(self.claimed_end - self.extension_end, 0)
+
+    @property
+    def truncated(self) -> bool:
+        return self.status == 'overrun'
+
+    @property
+    def kind(self) -> str:
+        return self.status
+
+    @property
+    def state(self) -> str:
+        return self.status
+
+    @property
+    def content(self) -> bytes:
+        return self.payload.rstrip(b'\x00')
+
+    @property
+    def extension(self) -> NiftiExtension | None:
+        if self._extension is None and self.valid:
+            self._extension = self.to_extension()
+        return self._extension
+
+    def to_extension(self, *, preserve_raw: bool = False, trim: bool = True) -> NiftiExtension:
+        """Return a nibabel extension object for this record.
+
+        With ``preserve_raw=True`` the bytes observed inside the extension area
+        are kept verbatim.  Otherwise trailing NUL padding is removed, matching
+        the historical ``Nifti1Extensions.from_fileobj`` behaviour.
+        """
+        payload = self.payload if preserve_raw or not trim else self.payload.rstrip(b'\x00')
+        try:
+            handler = extension_codes.handler[self.ecode]
+        except KeyError:
+            handler = Nifti1Extension
+        return handler(self.ecode, payload)
+
+    def as_dict(self) -> dict[str, ty.Any]:
+        return {
+            'index': self.index,
+            'offset': self.offset,
+            'esize': self.esize,
+            'ecode': self.ecode,
+            'status': self.status,
+            'actual_end': self.actual_end,
+            'claimed_end': self.claimed_end,
+            'reason': self.reason,
+        }
+
+
+class Nifti1ExtensionAudit(list):
+    """List-like result of a bounded scan of a NIfTI-1 extension area."""
+
+    def __init__(
+        self,
+        records: ty.Iterable[Nifti1ExtensionRecord] = (),
+        *,
+        extension_start: int = 352,
+        extension_end: int = 352,
+        header: Nifti1Header | None = None,
+        bytes_read: int | None = None,
+    ) -> None:
+        super().__init__(records)
+        self.extension_start = extension_start
+        self.extension_end = extension_end
+        self.header = header
+        self.bytes_read = bytes_read
+
+    @property
+    def records(self) -> list[Nifti1ExtensionRecord]:
+        return list(self)
+
+    @property
+    def entries(self) -> list[Nifti1ExtensionRecord]:
+        return self.records
+
+    @property
+    def items(self) -> list[Nifti1ExtensionRecord]:
+        return self.records
+
+    @property
+    def statuses(self) -> list[str]:
+        return [record.status for record in self]
+
+    @property
+    def codes(self) -> list[int]:
+        return [record.ecode for record in self]
+
+    @property
+    def labels(self) -> list[str | None]:
+        return [record.label for record in self]
+
+    @property
+    def offsets(self) -> list[int]:
+        return [record.offset for record in self]
+
+    @property
+    def extension_size(self) -> int:
+        return self.extension_end - self.extension_start
+
+    @property
+    def problems(self) -> list[Nifti1ExtensionRecord]:
+        return [record for record in self if record.problem]
+
+    @property
+    def invalid(self) -> list[Nifti1ExtensionRecord]:
+        return [record for record in self if record.status == 'invalid']
+
+    @property
+    def overruns(self) -> list[Nifti1ExtensionRecord]:
+        return [record for record in self if record.status == 'overrun']
+
+    @property
+    def unknown(self) -> list[Nifti1ExtensionRecord]:
+        return [record for record in self if record.status == 'unknown']
+
+    @property
+    def valid(self) -> list[Nifti1ExtensionRecord]:
+        return [record for record in self if record.valid]
+
+    @property
+    def first_problem(self) -> Nifti1ExtensionRecord | None:
+        return next((record for record in self if record.problem), None)
+
+    @property
+    def has_overrun(self) -> bool:
+        return any(record.overrun for record in self)
+
+    def get_status(self, index: int) -> str:
+        return self[index].status
+
+    def summary(self) -> list[dict[str, ty.Any]]:
+        return [record.as_dict() for record in self]
+
+    @property
+    def manifest(self) -> list[dict[str, ty.Any]]:
+        return self.summary()
+
+
+def _file_size(fileobj: ty.BinaryIO) -> int | None:
+    try:
+        position = fileobj.tell()
+        fileobj.seek(0, os.SEEK_END)
+        size = fileobj.tell()
+        fileobj.seek(position)
+        return size
+    except (AttributeError, OSError):
+        return None
+
+
+def _extension_status(ecode: int) -> str:
+    try:
+        extension_codes.label[ecode]
+    except KeyError:
+        return 'unknown'
+    return 'ok'
+
+
+def _read_extension_records(
+    fileobj: ty.BinaryIO,
+    size: int,
+    byteswap: bool,
+    *,
+    warn: bool = False,
+) -> Nifti1ExtensionAudit:
+    """Read extension records without crossing the supplied region boundary."""
+    start = fileobj.tell()
+    read_to_end = size < 0
+    end = _file_size(fileobj) if read_to_end else start + int(size)
+    if end is not None:
+        end = max(end, start)
+        if not read_to_end:
+            end = min(end, start + int(size))
+
+    records: list[Nifti1ExtensionRecord] = []
+    position = start
+    index = 0
+    while True:
+        remaining = None if end is None else end - position
+        if remaining is not None and remaining < 8:
+            break
+        header = fileobj.read(8)
+        if not header:
+            break
+        if len(header) < 8:
+            records.append(
+                Nifti1ExtensionRecord(
+                    index=index,
+                    offset=position,
+                    esize=0,
+                    ecode=0,
+                    status='invalid',
+                    raw=header,
+                    actual_end=position + len(header),
+                    claimed_end=position + len(header),
+                    extension_start=start,
+                    extension_end=end if end is not None else position + len(header),
+                    reason='truncated extension header',
+                )
+            )
+            break
+        if header == bytes(8):
+            break
+
+        ext_def = np.frombuffer(header, dtype=np.int32)
+        if byteswap:
+            ext_def = ext_def.byteswap()
+        esize = int(ext_def[0])
+        ecode = int(ext_def[1])
+
+        payload_available = None if remaining is None else max(remaining - 8, 0)
+        if esize < 8:
+            records.append(
+                Nifti1ExtensionRecord(
+                    index=index,
+                    offset=position,
+                    esize=esize,
+                    ecode=ecode,
+                    status='invalid',
+                    raw=header,
+                    actual_end=position + 8,
+                    claimed_end=position + 8,
+                    extension_start=start,
+                    extension_end=end if end is not None else position + 8,
+                    reason='extension size must be at least 8 bytes',
+                )
+            )
+            break
+
+        wanted = esize - 8
+        if payload_available is None:
+            payload = fileobj.read(wanted)
+            status = 'overrun' if len(payload) < wanted else _extension_status(ecode)
+        elif wanted <= payload_available:
+            payload = fileobj.read(wanted)
+            status = _extension_status(ecode)
+        else:
+            payload = fileobj.read(payload_available)
+            status = 'overrun'
+
+        if warn and esize % 16:
+            warnings.warn(
+                'Extension size is not a multiple of 16 bytes; '
+                'Assuming size is correct and hoping for the best',
+                UserWarning,
+            )
+
+        actual_end = position + 8 + len(payload)
+        claimed_end = position + esize
+        reason = ''
+        if status == 'overrun':
+            boundary = end if end is not None else actual_end
+            reason = f'extension claims {esize} bytes past boundary at byte {boundary}'
+        records.append(
+            Nifti1ExtensionRecord(
+                index=index,
+                offset=position,
+                esize=esize,
+                ecode=ecode,
+                status=status,
+                payload=payload,
+                raw=header + payload,
+                actual_end=actual_end,
+                claimed_end=claimed_end,
+                extension_start=start,
+                extension_end=end if end is not None else actual_end,
+                reason=reason,
+            )
+        )
+        index += 1
+        position = actual_end
+        if status in ('overrun', 'invalid'):
+            break
+        if end is None and len(payload) < wanted:
+            break
+        if remaining is not None and position >= end:
+            break
+
+    return Nifti1ExtensionAudit(
+        records,
+        extension_start=start,
+        extension_end=end if end is not None else position,
+    )
+
+
 class Nifti1Extensions(list):
     """Simple extension collection, implemented as a list-subclass."""
 
@@ -726,7 +1144,16 @@ class Nifti1Extensions(list):
             e.write_to(fileobj, byteswap)
 
     @classmethod
-    def from_fileobj(klass, fileobj, size, byteswap):
+    def from_fileobj(
+        klass,
+        fileobj,
+        size,
+        byteswap,
+        *,
+        keep_invalid=False,
+        preserve_raw=None,
+        read_to_end=None,
+    ):
         """Read header extensions from a fileobj
 
         Parameters
@@ -744,53 +1171,28 @@ class Nifti1Extensions(list):
         An extension list. This list might be empty in case not extensions
         were present in fileobj.
         """
-        # make empty extension list
+        if read_to_end:
+            size = -1
+        if preserve_raw is not None:
+            keep_invalid = preserve_raw
         extensions = klass()
-        # assume the file pointer is at the beginning of any extensions.
-        # read until the whole header is parsed (each extension is a multiple
-        # of 16 bytes) or in case of a separate header file till the end
-        # (break inside the body)
-        while size >= 16 or size < 0:
-            # the next 8 bytes should have esize and ecode
-            ext_def = fileobj.read(8)
-            # nothing was read and instructed to read till the end
-            # -> assume all extensions where parsed and break
-            if not len(ext_def) and size < 0:
-                break
-            # otherwise there should be a full extension header
-            if not len(ext_def) == 8:
-                raise HeaderDataError('failed to read extension header')
-            ext_def = np.frombuffer(ext_def, dtype=np.int32)
-            if byteswap:
-                ext_def = ext_def.byteswap()
-            # be extra verbose
-            ecode = ext_def[1]
-            esize = ext_def[0]
-            if esize < 8:
-                raise HeaderDataError('extension size must be at least 8 bytes')
-            if esize % 16:
+        audit = _read_extension_records(fileobj, size, byteswap, warn=True)
+        extensions.records = audit.records
+        extensions.audit = audit
+        extensions.problems = audit.problems
+        extensions.extension_start = audit.extension_start
+        extensions.extension_end = audit.extension_end
+        for record in audit:
+            if record.status == 'invalid':
+                raise HeaderDataError(record.reason or 'invalid extension record')
+            if record.status == 'overrun':
                 warnings.warn(
-                    'Extension size is not a multiple of 16 bytes; '
-                    'Assuming size is correct and hoping for the best',
+                    f'Extension at byte {record.offset} overruns the extension area; '
+                    'ignoring the malformed record and all that follow',
                     UserWarning,
                 )
-            # read extension itself; esize includes the 8 bytes already read
-            evalue = fileobj.read(int(esize - 8))
-            if not len(evalue) == esize - 8:
-                raise HeaderDataError('failed to read extension content')
-            # note that we read a full extension
-            size -= esize
-            # store raw extension content, but strip trailing NULL chars
-            evalue = evalue.rstrip(b'\x00')
-            # 'extension_codes' also knows the best implementation to handle
-            # a particular extension type
-            try:
-                ext = extension_codes.handler[ecode](ecode, evalue)
-            except KeyError:
-                # unknown extension type
-                # XXX complain or fail or go with a generic extension
-                ext = Nifti1Extension(ecode, evalue)
-            extensions.append(ext)
+            if record.valid or keep_invalid:
+                extensions.append(record.to_extension(preserve_raw=keep_invalid))
         return extensions
 
 
@@ -2451,6 +2853,463 @@ class Nifti1Image(Nifti1Pair, SerializableImage):
         super().update_header()
         hdr = self._header
         hdr['magic'] = hdr.single_magic
+
+
+@dataclass
+class Nifti1DataBoundary:
+    """Independently checked location of a single-file NIfTI image payload."""
+
+    offset: int
+    header_offset: int
+    file_size: int | None = None
+    data_size: int | None = None
+    verified: bool = False
+    reason: str = ''
+
+    @property
+    def data_offset(self) -> int:
+        return self.offset
+
+    @property
+    def data_start(self) -> int:
+        return self.offset
+
+    @property
+    def voxel_offset(self) -> int:
+        return self.offset
+
+    @property
+    def independent_offset(self) -> int | None:
+        return self.file_size - self.data_size if self.file_size is not None and self.data_size is not None else None
+
+    @property
+    def nbytes(self) -> int | None:
+        return self.data_size
+
+
+@contextmanager
+def _open_binary_source(source):
+    if hasattr(source, 'read'):
+        yield source
+        return
+    with openers.ImageOpener(os.fspath(source), 'rb') as fileobj:
+        yield fileobj
+
+
+def _read_header_and_extensions(fileobj, *, check=False):
+    if hasattr(fileobj, 'seek'):
+        fileobj.seek(0)
+    raw_header = fileobj.read(Nifti1Header.template_dtype.itemsize)
+    if len(raw_header) < Nifti1Header.template_dtype.itemsize:
+        raise HeaderDataError('failed to read NIfTI-1 header')
+    header = Nifti1Header(raw_header, check=check)
+    marker = fileobj.read(4)
+    extension_start = Nifti1Header.template_dtype.itemsize + 4
+    if len(marker) < 4 or marker[0:1] == b'\x00':
+        audit = Nifti1ExtensionAudit(
+            extension_start=extension_start,
+            extension_end=extension_start,
+            header=header,
+            bytes_read=0,
+        )
+        header.extensions = Nifti1Extensions()
+        header.extensions.records = []
+        header.extensions.audit = audit
+        header.extensions.problems = []
+        return header, audit
+
+    if header.is_single:
+        extension_end = int(header['vox_offset'])
+        if extension_end <= extension_start:
+            audit = Nifti1ExtensionAudit(
+                extension_start=extension_start,
+                extension_end=extension_start,
+                header=header,
+                bytes_read=0,
+            )
+            header.extensions = Nifti1Extensions()
+            header.extensions.records = []
+            header.extensions.audit = audit
+            header.extensions.problems = []
+            return header, audit
+        extension_size = extension_end - extension_start
+    else:
+        extension_size = -1
+
+    byteswap = endian_codes['native'] != header.endianness
+    audit = _read_extension_records(fileobj, extension_size, byteswap)
+    audit.header = header
+    header.extensions = Nifti1Extensions(
+        record.to_extension() for record in audit if record.valid
+    )
+    header.extensions.records = audit.records
+    header.extensions.audit = audit
+    header.extensions.problems = audit.problems
+    header.extensions.extension_start = audit.extension_start
+    header.extensions.extension_end = audit.extension_end
+    return header, audit
+
+
+def audit_nifti1_extensions(source) -> Nifti1ExtensionAudit:
+    """Audit NIfTI-1 extension records without reading image payload bytes.
+
+    ``source`` may be a filename or an open binary file object.  Every record
+    is bounded by the extension area, so a bad length cannot consume voxel
+    data or be mistaken for a subsequent extension header.
+    """
+    with _open_binary_source(source) as fileobj:
+        _, audit = _read_header_and_extensions(fileobj)
+        return audit
+
+
+def _nifti1_data_size(header: Nifti1Header) -> int | None:
+    try:
+        shape = header.get_data_shape()
+        dtype = header.get_data_dtype()
+    except (HeaderDataError, TypeError, ValueError):
+        return None
+    if not shape or any(int(dim) <= 0 for dim in shape):
+        return 0
+    return int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
+
+
+def _source_file_size(source) -> int | None:
+    if not hasattr(source, 'read'):
+        path = os.fspath(source)
+        if path.endswith(('.gz', '.bz2')):
+            return None
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return None
+    name = getattr(source, 'name', None)
+    if isinstance(name, (str, bytes, os.PathLike)):
+        name_path = os.fspath(name)
+        suffixes = (b'.gz', b'.bz2') if isinstance(name_path, bytes) else ('.gz', '.bz2')
+        if name_path.endswith(suffixes):
+            return None
+    return _file_size(source)
+
+
+def _data_boundary_from_header(header, file_size):
+    header_offset = int(header.get_data_offset())
+    data_size = _nifti1_data_size(header)
+    independent = None if file_size is None or data_size is None else file_size - data_size
+    plausible = (
+        independent is not None
+        and independent >= Nifti1Header.single_vox_offset
+        and independent <= file_size
+    )
+    if plausible:
+        verified = independent == header_offset
+        reason = '' if verified else f'header vox_offset {header_offset} disagrees with file boundary'
+        return Nifti1DataBoundary(
+            offset=int(independent),
+            header_offset=header_offset,
+            file_size=file_size,
+            data_size=data_size,
+            verified=verified,
+            reason=reason,
+        )
+    reason = 'file boundary unavailable or implausible; using header vox_offset'
+    return Nifti1DataBoundary(
+        offset=header_offset,
+        header_offset=header_offset,
+        file_size=file_size,
+        data_size=data_size,
+        verified=False,
+        reason=reason,
+    )
+
+
+def find_nifti1_data_boundary(source, *, header=None, file_size=None) -> Nifti1DataBoundary:
+    """Find the image payload start from header shape/dtype and file size.
+
+    The size-derived boundary is preferred when it is plausible.  ``verified``
+    is true when it agrees with the header's ``vox_offset``.
+    """
+    with _open_binary_source(source) as fileobj:
+        if header is None:
+            header, _ = _read_header_and_extensions(fileobj)
+        if file_size is None:
+            file_size = _source_file_size(fileobj)
+    return _data_boundary_from_header(header, file_size)
+
+
+def recover_nifti1_image(
+    source,
+    *,
+    mmap=False,
+    keep_file_open=False,
+    include_invalid=False,
+    keep_invalid=None,
+    preserve_raw=None,
+) -> Nifti1Image:
+    """Open a NIfTI-1 image using a checked payload boundary.
+
+    Extensions are parsed only inside the extension area.  Image data remain in
+    an :class:`~nibabel.arrayproxy.ArrayProxy`, so indexing a plane reads only
+    that plane.
+    """
+    if keep_invalid is not None:
+        include_invalid = keep_invalid
+    if preserve_raw is not None:
+        include_invalid = preserve_raw
+    if not hasattr(source, 'read'):
+        filename = os.fspath(source)
+        with _open_binary_source(filename) as fileobj:
+            header, audit = _read_header_and_extensions(fileobj)
+            file_size = _source_file_size(fileobj)
+        data_boundary = _data_boundary_from_header(header, file_size)
+    else:
+        with _open_binary_source(source) as fileobj:
+            header, audit = _read_header_and_extensions(fileobj)
+            file_size = _source_file_size(fileobj)
+        data_boundary = _data_boundary_from_header(header, file_size)
+        filename = getattr(source, 'name', None)
+        if not isinstance(filename, (str, bytes, os.PathLike)):
+            raise ValueError('image recovery requires a filename or named file object')
+        filename = os.fspath(filename)
+
+    header = header.copy()
+    header['vox_offset'] = data_boundary.offset
+    header.extensions = Nifti1Extensions(
+        record.to_extension(preserve_raw=include_invalid)
+        for record in audit
+        if record.valid or (include_invalid and record.status == 'overrun')
+    )
+    header.extensions.records = audit.records
+    header.extensions.audit = audit
+    header.extensions.problems = audit.problems
+    proxy = ArrayProxy(filename, header, mmap=mmap, keep_file_open=keep_file_open)
+    file_map = {'image': FileHolder(filename=filename)}
+    image = Nifti1Image(proxy, header.get_best_affine(), header=header, file_map=file_map)
+    image._header['vox_offset'] = data_boundary.offset
+    image.extension_records = audit.records
+    image.extension_audit = audit
+    image.data_boundary = data_boundary
+    image.data_offset = data_boundary.offset
+    return image
+
+
+def read_nifti1_plane(source, index=0, axis=-1, **kwargs):
+    """Read only one plane from a recovered NIfTI-1 image."""
+    image = recover_nifti1_image(source, **kwargs)
+    slicer = [slice(None)] * image.ndim
+    slicer[axis] = index
+    return np.asanyarray(image.dataobj[tuple(slicer)])
+
+
+def _select_extension_records(audit, selection):
+    if selection is None:
+        return [record for record in audit if record.valid]
+    if isinstance(selection, (int, np.integer, str, NiftiExtension, Nifti1ExtensionRecord)):
+        selection = [selection]
+    selected = []
+    for item in selection:
+        if isinstance(item, Nifti1ExtensionRecord):
+            selected.append(item)
+        elif isinstance(item, (int, np.integer)):
+            selected.append(audit[int(item)])
+        elif isinstance(item, str):
+            matches = [
+                record
+                for record in audit
+                if record.label == item or str(record.ecode) == item
+            ]
+            if not matches:
+                raise KeyError(f'no extension matching {item!r}')
+            selected.extend(matches)
+        elif isinstance(item, NiftiExtension):
+            matches = [
+                record
+                for record in audit
+                if record.ecode == item.get_code() and record.payload.rstrip(b'\x00') == item.content
+            ]
+            if not matches:
+                raise KeyError('no extension record matching the supplied extension')
+            selected.append(matches[0])
+        else:
+            raise TypeError(f'cannot select extension from {item!r}')
+    return selected
+
+
+def _extension_payload(record, preserve_raw):
+    if preserve_raw:
+        return record.payload
+    return record.to_extension(trim=True).content
+
+
+def _write_extension_record(fileobj, record, byteswap, preserve_raw):
+    payload = _extension_payload(record, preserve_raw)
+    esize = (len(payload) + 8 + 15) // 16 * 16
+    extinfo = np.array((esize, record.ecode), dtype=np.int32)
+    if byteswap:
+        extinfo = extinfo.byteswap()
+    fileobj.write(extinfo.tobytes())
+    fileobj.write(payload)
+    fileobj.write(bytes(esize - 8 - len(payload)))
+    return esize
+
+
+def _copy_preserving_sparse_holes(source, destination, chunk_size=1 << 20):
+    while True:
+        block = source.read(chunk_size)
+        if not block:
+            break
+        if not block.strip(b'\x00'):
+            destination.seek(len(block), os.SEEK_CUR)
+        else:
+            destination.write(block)
+    destination.truncate(source.tell())
+
+
+def rewrite_nifti1_extensions(
+    source,
+    destination=None,
+    *,
+    extensions=None,
+    selected=None,
+    keep=None,
+    preserve_raw=True,
+    preserve_evidence=None,
+    keep_raw=None,
+    keep_invalid=False,
+) -> Nifti1Image:
+    """Write a legal extension subset while keeping the voxel payload intact.
+
+    The source is opened read-only.  ``extensions`` may contain record indices,
+    extension labels, extension objects or records; ``None`` selects every
+    structurally valid record.  ``preserve_raw=True`` keeps the exact bytes
+    observed inside the extension area as evidence, while repairing the length.
+    """
+    if selected is not None:
+        extensions = selected
+    if keep is not None:
+        extensions = keep
+    if preserve_evidence is not None:
+        preserve_raw = preserve_evidence
+    if keep_raw is not None:
+        preserve_raw = keep_raw
+    source_name = os.fspath(source)
+    if destination is None:
+        stem, suffix = os.path.splitext(source_name)
+        destination = f'{stem}_fixed{suffix}'
+    destination_name = os.fspath(destination)
+    if source_name.endswith(('.gz', '.bz2')) or destination_name.endswith(('.gz', '.bz2')):
+        raise ValueError('extension rewriting requires uncompressed NIfTI files')
+    if os.path.abspath(source_name) == os.path.abspath(destination_name):
+        raise ValueError('refusing to rewrite the read-only source in place')
+
+    with open(source_name, 'rb') as fileobj:
+        header, audit = _read_header_and_extensions(fileobj)
+        file_size = _source_file_size(fileobj)
+    selected = _select_extension_records(audit, extensions)
+    if not keep_invalid:
+        selected = [
+            record for record in selected if record.valid or record.status == 'overrun'
+        ]
+    data_boundary = _data_boundary_from_header(header, file_size)
+    data_offset = data_boundary.offset
+
+    with open(source_name, 'rb') as source_file, open(destination_name, 'wb') as destination_file:
+        _copy_preserving_sparse_holes(source_file, destination_file)
+
+    patched_header = header.copy()
+    patched_header['vox_offset'] = data_offset
+    byteswap = endian_codes['native'] != patched_header.endianness
+    with open(destination_name, 'r+b') as fileobj:
+        fileobj.seek(0)
+        fileobj.write(patched_header.binaryblock)
+        if selected:
+            fileobj.write(b'\x01\x00\x00\x00')
+            for record in selected:
+                _write_extension_record(fileobj, record, byteswap, preserve_raw)
+        else:
+            fileobj.write(b'\x00\x00\x00\x00')
+        if fileobj.tell() > data_offset:
+            raise HeaderDataError('selected extensions do not fit before the voxel payload')
+        fileobj.write(bytes(data_offset - fileobj.tell()))
+
+    image = recover_nifti1_image(destination_name)
+    image.rewritten_extensions = selected
+    image.output_filename = destination_name
+    return image
+
+
+def recover_nifti1(
+    source,
+    destination=None,
+    *,
+    extensions=None,
+    selected=None,
+    keep=None,
+    preserve_raw=True,
+    preserve_evidence=None,
+    keep_raw=None,
+    keep_invalid=False,
+    out=None,
+    output=None,
+    **kwargs,
+):
+    """Recover a NIfTI-1 image, optionally rewriting a legal extension subset."""
+    if out is not None:
+        destination = out
+    if output is not None:
+        destination = output
+    if destination is None:
+        return recover_nifti1_image(source, **kwargs)
+    return rewrite_nifti1_extensions(
+        source,
+        destination,
+        extensions=extensions,
+        selected=selected,
+        keep=keep,
+        preserve_raw=preserve_raw,
+        preserve_evidence=preserve_evidence,
+        keep_raw=keep_raw,
+        keep_invalid=keep_invalid,
+    )
+
+
+audit_extensions = audit_nifti1_extensions
+inspect_extensions = audit_nifti1_extensions
+scan_nifti1_extensions = audit_nifti1_extensions
+scan_extensions = audit_nifti1_extensions
+read_nifti1_extensions = audit_nifti1_extensions
+read_extensions = audit_nifti1_extensions
+audit_extension_records = audit_nifti1_extensions
+recover_image = recover_nifti1_image
+recover_nifti = recover_nifti1
+recover_nifti1_data = recover_nifti1_image
+recover_nifti_image = recover_nifti1_image
+recover_nifti1_plane = read_nifti1_plane
+load_nifti1_plane = read_nifti1_plane
+read_plane = read_nifti1_plane
+rewrite_extensions = rewrite_nifti1_extensions
+rewrite_valid_subset = rewrite_nifti1_extensions
+rewrite_nifti1 = rewrite_nifti1_extensions
+rewrite_nifti_subset = rewrite_nifti1_extensions
+repair_nifti1 = recover_nifti1
+find_data_boundary = find_nifti1_data_boundary
+Nifti1ExtensionInfo = Nifti1ExtensionRecord
+Nifti1ExtensionInventory = Nifti1ExtensionAudit
+Nifti1ExtensionEvidence = Nifti1ExtensionRecord
+ExtensionAudit = Nifti1ExtensionAudit
+ExtensionRecord = Nifti1ExtensionRecord
+DataBoundary = Nifti1DataBoundary
+
+
+def scan_extension_records(source, size=None, byteswap=False, *, start=None, warn=False):
+    """Scan extension records from a whole file or a bounded byte region."""
+    if size is None:
+        return audit_nifti1_extensions(source)
+    if start is not None:
+        source.seek(start)
+    return _read_extension_records(source, size, byteswap, warn=warn)
+
+
+read_extension_records = scan_extension_records
 
 
 def load(filename):

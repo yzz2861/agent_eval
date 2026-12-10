@@ -1365,6 +1365,56 @@ def test_extension_io():
         assert ext2 == ebacks[1]
 
 
+def test_extension_overrun_does_not_consume_voxel_data(tmp_path):
+    hdr = Nifti1Header()
+    hdr.set_data_shape((2, 2, 2))
+    hdr.set_data_dtype(np.uint8)
+    hdr['magic'] = b'n+1\x00'
+    first = struct.pack('<ii', 32, 6) + b'comment' + bytes(17)
+    second = struct.pack('<ii', 64, 999) + b'voxel-ish' + bytes(15)
+    ext_area = first + second
+    hdr['vox_offset'] = 352 + len(ext_area)
+    path = tmp_path / 'overrun.nii'
+    path.write_bytes(hdr.binaryblock + b'\x01\x00\x00\x00' + ext_area + bytes(8))
+
+    audit = nifti1.audit_nifti1_extensions(path)
+    assert audit.statuses == ['ok', 'overrun']
+    assert audit[0].offset == 352
+    assert audit[1].offset == 384
+    assert audit[1].content == b'voxel-ish'
+    assert audit[1].overrun_by == 32
+
+    with pytest.warns(UserWarning, match='overruns the extension area'):
+        image = load(path)
+    assert image.shape == (2, 2, 2)
+    assert [ext.get_code() for ext in image.header.extensions] == [6]
+
+
+def test_rewrite_extension_subset_keeps_data_boundary(tmp_path):
+    data = np.arange(24, dtype=np.uint8).reshape((2, 3, 4))
+    image = Nifti1Image(data, np.eye(4))
+    image.header.extensions.append(Nifti1Extension(6, b'first'))
+    image.header.extensions.append(Nifti1Extension(4, b'second'))
+    source = tmp_path / 'source.nii'
+    image.to_filename(source)
+    boundary = nifti1.find_nifti1_data_boundary(source)
+    source_audit = nifti1.audit_nifti1_extensions(source)
+    original_offset = boundary.offset
+    assert source_audit.extension_end == original_offset
+
+    destination = tmp_path / 'subset.nii'
+    rewritten = nifti1.rewrite_nifti1_extensions(source, destination, extensions=[1])
+    assert rewritten.header['vox_offset'] == original_offset
+    assert boundary.offset == original_offset
+
+    reopened = load(destination)
+    assert nifti1.audit_nifti1_extensions(destination).extension_end == original_offset
+    assert reopened.dataobj._offset == original_offset
+    assert [ext.get_code() for ext in reopened.header.extensions] == [4]
+    assert reopened.header.extensions[0].content == b'second'
+    assert_array_equal(reopened.dataobj[:], data)
+
+
 def test_nifti_extensions():
     nim = load(image_file)
     # basic checks of the available extensions

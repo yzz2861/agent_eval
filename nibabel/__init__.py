@@ -58,7 +58,27 @@ from .imageclasses import all_image_classes
 from .loadsave import load, save
 from .minc1 import Minc1Image
 from .minc2 import Minc2Image
-from .nifti1 import Nifti1Header, Nifti1Image, Nifti1Pair
+from .nifti1 import (
+    Nifti1DataBoundary,
+    Nifti1ExtensionAudit,
+    Nifti1ExtensionRecord,
+    Nifti1Header,
+    Nifti1Image,
+    Nifti1Pair,
+    audit_extensions,
+    audit_nifti1_extensions,
+    find_data_boundary,
+    find_nifti1_data_boundary,
+    read_nifti1_plane,
+    recover_image,
+    recover_nifti,
+    recover_nifti1,
+    recover_nifti1_image,
+    repair_nifti1,
+    rewrite_extensions,
+    rewrite_nifti1_extensions,
+    rewrite_valid_subset,
+)
 from .nifti2 import Nifti2Header, Nifti2Image, Nifti2Pair
 from .orientations import (
     OrientationError,
