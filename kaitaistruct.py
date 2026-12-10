@@ -141,6 +141,36 @@ class SubIO(BufferedIOBase):
         self._checkClosed()
         return self._pos
 
+    def physical_size(self):
+        if isinstance(self.parent_io, SubIO):
+            parent_size = self.parent_io.physical_size()
+            if parent_size is None:
+                return None
+            return max(0, min(self.size, parent_size - self.parent_start))
+
+        tell = getattr(self.parent_io, "tell", None)
+        seek = getattr(self.parent_io, "seek", None)
+        if not callable(tell) or not callable(seek):
+            return None
+
+        try:
+            current_position = tell()
+            end_position = seek(0, SEEK_END)
+            if not isinstance(end_position, int):
+                end_position = tell()
+            seek(current_position)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+        return max(0, min(self.size, end_position - self.parent_start))
+
+    @property
+    def truncation_offset(self):
+        physical_size = self.physical_size()
+        if physical_size is None or physical_size >= self.size:
+            return None
+        return physical_size
+
     def read(self, size=-1, /):
         if size is None:
             size = -1
@@ -222,6 +252,15 @@ class KaitaiStream:
         # more universal not to use read() at all. See also
         # <https://github.com/kaitai-io/kaitai_struct_python_runtime/issues/75>.
         return self._io.tell() >= self.size()
+
+    def is_physical_eof(self):
+        if not self.bits_write_mode and self.bits_left > 0:
+            return False
+        if isinstance(self._io, SubIO):
+            physical_size = self._io.physical_size()
+            if physical_size is not None:
+                return self._io.tell() >= physical_size
+        return self.is_eof()
 
     def seek(self, n):
         if n < 0:
@@ -490,14 +529,39 @@ class KaitaiStream:
         if not is_satisfiable:
             # noinspection PyUnboundLocalVariable
             msg = f"requested {n} bytes, but only {num_bytes_available} bytes available"
-            raise EndOfStreamError(msg, n, num_bytes_available)
+            raise self._end_of_stream_error(msg, n, num_bytes_available)
 
         # noinspection PyUnboundLocalVariable
         return r
 
+    def _end_of_stream_error(self, msg, bytes_needed, bytes_available):
+        position = self.pos()
+        declared_size = None
+        physical_size = None
+        truncation_position = None
+
+        if isinstance(self._io, SubIO):
+            declared_size = self._io.size
+            physical_size = self._io.physical_size()
+            truncation_position = self._io.truncation_offset
+            if truncation_position is None:
+                truncation_position = position
+
+        error = EndOfStreamError(msg, bytes_needed, bytes_available)
+        error.position = position
+        error.declared_size = declared_size
+        error.physical_size = physical_size
+        error.truncation_position = truncation_position
+        return error
+
     def read_bytes_full(self):
         self.align_to_byte()
-        return self._io.read()
+        io = self._io
+        seekable = getattr(io, "seekable", None)
+        if callable(seekable) and seekable():
+            remaining = max(0, self.size() - self.pos())
+            return self._read_bytes_not_aligned(remaining)
+        return io.read()
 
     def read_bytes_term(self, term, include_term, consume_term, eos_error):
         self.align_to_byte()
@@ -1078,6 +1142,10 @@ class EndOfStreamError(KaitaiStructError, EOFError):
         super().__init__(msg, None)
         self.bytes_needed = bytes_needed
         self.bytes_available = bytes_available
+        self.position = None
+        self.declared_size = None
+        self.physical_size = None
+        self.truncation_position = None
 
 
 class NoTerminatorFoundError(EndOfStreamError):
