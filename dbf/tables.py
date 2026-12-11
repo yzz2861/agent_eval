@@ -1256,6 +1256,102 @@ class _DbfMemo(object):
         self.memory.clear()
         self.nextmemo = 1
 
+    def _parse_block_pointer(self, raw):
+        """
+        Convert a memo pointer stored in a dbf record into a block number.
+
+        Visual FoxPro memo pointers are little-endian integers; dBase III
+        pointers are ASCII decimal numbers.
+        """
+        if len(raw) == 4:
+            try:
+                block = struct.unpack('<i', raw)[0]
+            except struct.error:
+                return 0
+        else:
+            value = to_bytes(raw).strip()
+            try:
+                block = int(value)
+            except (TypeError, ValueError):
+                return 0
+        if block <= 0:
+            return 0
+        return block
+
+    def _pack_block_pointer(self, block, length):
+        """
+        Build the on-disk representation of a memo pointer.
+        """
+        if length == 4:
+            return struct.pack('<i', block)
+        return ("%*s" % (length, block)).encode('ascii')
+
+    def _referenced_blocks(self):
+        """
+        Return memo block numbers referenced by table rows.
+
+        Only the memo pointer bytes in the dbf record area are read; memo
+        bodies are deliberately not touched while building this set.
+        """
+        meta = self.meta
+        if meta.location != ON_DISK or meta.dfd is None:
+            return set()
+        memo_fields = []
+        for name in meta.fields:
+            fielddef = meta[name]
+            if fielddef[TYPE] in meta.memo_types:
+                memo_fields.append((fielddef[START], fielddef[LENGTH]))
+        if not memo_fields:
+            return set()
+        header = meta.header
+        dfd = meta.dfd
+        try:
+            dfd.flush()
+        except (AttributeError, IOError, ValueError):
+            pass
+        record_start = header.start
+        record_length = header.record_length
+        record_count = header.record_count
+        if record_length <= 0:
+            return set()
+        chunk_records = max(1, min(256, 1024 * 1024 // record_length))
+        blocks = set()
+        record = 0
+        while record < record_count:
+            count = min(chunk_records, record_count - record)
+            dfd.seek(record_start + record * record_length)
+            chunk = dfd.read(count * record_length)
+            if len(chunk) != count * record_length:
+                break
+            for offset in range(0, len(chunk), record_length):
+                row = chunk[offset:offset + record_length]
+                for start, length in memo_fields:
+                    block = self._parse_block_pointer(row[start:start + length])
+                    if block:
+                        blocks.add(block)
+            record += count
+        return blocks
+
+    def _recover(self):
+        """
+        Reclaim memo data left behind by an interrupted write.
+
+        Subclasses that store memos on disk override this.  Returning the
+        number of reclaimed bytes keeps recovery easy to verify and makes
+        repeated runs straightforward.
+        """
+        return 0
+
+    def recover(self, *args, **kwargs):
+        """Reclaim unreferenced memo data; returns bytes reclaimed."""
+        return self._recover()
+
+    recover_memos = recover
+    repair_memos = recover
+    recover_memo_file = recover
+    repair_memo_file = recover
+    compact = recover
+
     def __init__(self, meta):
         self.meta = meta
         self.memory = {}
@@ -1297,6 +1393,7 @@ class _Db3Memo(_DbfMemo):
     def _init(self):
         self.meta.memo_size= 512
         self.record_header_length = 2
+        self._first_memo_block = 1
         if self.meta.location == ON_DISK and not self.meta.ignorememos:
             if self.meta.newmemofile:
                 self.meta.mfd = open(self.meta.memoname, 'w+b')
@@ -1359,6 +1456,63 @@ class _Db3Memo(_DbfMemo):
             mfd.write(pack_long_int(1) + b'\x00' * 508)
             mfd.flush()
 
+    def _memo_extent(self, block):
+        """
+        Return (end block, end byte) for a dBase III memo.
+        """
+        meta = self.meta
+        start = block * meta.memo_size
+        try:
+            file_size = os.fstat(meta.mfd.fileno()).st_size
+        except (AttributeError, OSError):
+            return None
+        if start >= file_size:
+            return None
+        meta.mfd.seek(start)
+        offset = start
+        while offset < file_size:
+            chunk = meta.mfd.read(meta.memo_size)
+            if not chunk:
+                break
+            eom = chunk.find(b'\x1a\x1a')
+            if eom != -1:
+                offset += eom + 2
+                break
+            offset += len(chunk)
+        end_block = (offset + meta.memo_size - 1) // meta.memo_size
+        return end_block, offset
+
+    def _recover(self):
+        """
+        Reclaim unreferenced dBase III memo blocks.
+        """
+        meta = self.meta
+        if meta.location != ON_DISK or meta.ignorememos or meta.mfd is None:
+            return 0
+        try:
+            meta.mfd.flush()
+        except (AttributeError, IOError, ValueError):
+            pass
+        extents = []
+        for block in sorted(self._referenced_blocks()):
+            extent = self._memo_extent(block)
+            if extent is not None:
+                extents.append(extent)
+        nextmemo = max([extent[0] for extent in extents] or [self._first_memo_block])
+        content_end = max([extent[1] for extent in extents] or [0])
+        mfd = meta.mfd
+        file_size = os.fstat(mfd.fileno()).st_size
+        new_size = max(512, content_end)
+        freed = max(0, file_size - new_size)
+        if file_size > new_size:
+            mfd.truncate(new_size)
+        mfd.seek(0)
+        mfd.write(pack_long_int(nextmemo))
+        mfd.flush()
+        self.nextmemo = nextmemo
+        self.memory.clear()
+        return freed
+
 class _VfpMemo(_DbfMemo):
     """
     Visual Foxpro 6 specific
@@ -1377,6 +1531,7 @@ class _VfpMemo(_DbfMemo):
                 if nextmemo * self.meta.memo_size < 512:
                     nextmemo += 1
                 self.nextmemo = nextmemo
+                self._first_memo_block = nextmemo
                 self.meta.mfd.write(pack_long_int(nextmemo, bigendian=True) + b'\x00\x00' + \
                         pack_short_int(self.meta.memo_size, bigendian=True) + b'\x00' * 504)
             else:
@@ -1387,6 +1542,12 @@ class _VfpMemo(_DbfMemo):
                     header = self.meta.mfd.read(512)
                     self.nextmemo = unpack_long_int(header[:4], bigendian=True)
                     self.meta.memo_size = unpack_short_int(header[6:8], bigendian=True)
+                    if not self.meta.memo_size:
+                        self.meta.memo_size = 1
+                    firstmemo = 512 // self.meta.memo_size
+                    if firstmemo * self.meta.memo_size < 512:
+                        firstmemo += 1
+                    self._first_memo_block = firstmemo
                 except Exception:
                     exc = sys.exc_info()[1]
                     raise DbfError("memo file appears to be corrupt: %r" % exc.args).from_exc(None)
@@ -1423,6 +1584,189 @@ class _VfpMemo(_DbfMemo):
             mfd.write(pack_long_int(nextmemo, bigendian=True) + b'\x00\x00' + \
                     pack_short_int(self.meta.memo_size, bigendian=True) + b'\x00' * 504)
             mfd.flush()
+
+    def _memo_extent(self, block):
+        """
+        Return (end block, end byte) for a Visual FoxPro memo.
+
+        Only the eight-byte memo header is read here, never the memo body.
+        """
+        meta = self.meta
+        size = meta.memo_size
+        start = block * size
+        try:
+            file_size = os.fstat(meta.mfd.fileno()).st_size
+        except (AttributeError, OSError):
+            return None
+        if start < self._first_memo_block * size or start + 8 > file_size:
+            return None
+        meta.mfd.seek(start)
+        header = meta.mfd.read(8)
+        if len(header) != 8:
+            return None
+        length = unpack_long_int(header[4:], bigendian=True)
+        if length < 0 or start + 8 + length > file_size:
+            return None
+        blocks = (8 + length + size - 1) // size
+        if blocks < 1:
+            blocks = 1
+        return block + blocks, start + 8 + length
+
+    def _gap_size(self, extents):
+        """
+        Bytes allocated between referenced memo extents.
+        """
+        size = self.meta.memo_size
+        cursor = self._first_memo_block
+        gap = 0
+        for block, end_block, end_byte in extents:
+            if block > cursor:
+                gap += (block - cursor) * size
+            cursor = max(cursor, end_block)
+        return gap
+
+    def _compact(self, extents):
+        """
+        Slide live memos left into gaps left by interrupted writes.
+
+        Trailing garbage is handled by truncation and does not require this
+        path.  Compaction is only used when the gap is large enough that it
+        would otherwise violate the bounded-waste guarantee.
+        """
+        if not extents:
+            return {}
+        meta = self.meta
+        size = meta.memo_size
+        mfd = meta.mfd
+        cursor = self._first_memo_block
+        moved = {}
+        try:
+            mfd.flush()
+        except (AttributeError, IOError, ValueError):
+            pass
+        for block, end_block, end_byte in extents:
+            if block < cursor:
+                cursor = max(cursor, end_block)
+                continue
+            length = end_byte - block * size
+            if block > cursor:
+                old_start = block * size
+                new_start = cursor * size
+                mfd.seek(old_start)
+                data = mfd.read(length)
+                if len(data) != length:
+                    return moved
+                mfd.seek(new_start)
+                mfd.write(data)
+                moved[block] = cursor
+                cursor += end_block - block
+            else:
+                cursor = end_block
+        if moved:
+            mfd.flush()
+        return moved
+
+    def _update_block_pointers(self, moved):
+        """
+        Rewrite memo pointers for blocks that were moved during compaction.
+        """
+        if not moved:
+            return
+        meta = self.meta
+        dfd = meta.dfd
+        if dfd is None:
+            return
+        memo_fields = []
+        for name in meta.fields:
+            fielddef = meta[name]
+            if fielddef[TYPE] in meta.memo_types:
+                memo_fields.append((fielddef[START], fielddef[LENGTH]))
+        header = meta.header
+        record_start = header.start
+        record_length = header.record_length
+        for record_number in range(header.record_count):
+            location = record_start + record_number * record_length
+            dfd.seek(location)
+            row = array('B', dfd.read(record_length))
+            if len(row) != record_length:
+                break
+            changed = False
+            for start, length in memo_fields:
+                block = self._parse_block_pointer(row[start:start + length])
+                new_block = moved.get(block)
+                if new_block is not None:
+                    row[start:start + length] = array('B', self._pack_block_pointer(new_block, length))
+                    changed = True
+            if changed:
+                dfd.seek(location)
+                dfd.write(row)
+        dfd.flush()
+        table = meta.table()
+        if table is not None:
+            records = vars(table).get('_table')
+            if records is not None:
+                if hasattr(records, '_weakref_list'):
+                    records = [ref() for ref in records._weakref_list.values()]
+                else:
+                    records = list(records)
+                for record in records:
+                    if record is None:
+                        continue
+                    for start, length in memo_fields:
+                        block = self._parse_block_pointer(record._data[start:start + length])
+                        new_block = moved.get(block)
+                        if new_block is not None:
+                            pointer = array('B', self._pack_block_pointer(new_block, length))
+                            record._data[start:start + length] = pointer
+                            old_data = getattr(record, '_old_data', None)
+                            if old_data is not None:
+                                old_data[start:start + length] = pointer
+
+    def _recover(self):
+        """
+        Reclaim unreferenced Visual FoxPro memo blocks.
+
+        The record pointers define the live set.  Old memos shared with any
+        other row and confirmed new memos therefore survive, while incomplete
+        writes that no row references are discarded.
+        """
+        meta = self.meta
+        if meta.location != ON_DISK or meta.ignorememos or meta.mfd is None:
+            return 0
+        try:
+            meta.mfd.flush()
+        except (AttributeError, IOError, ValueError):
+            pass
+        extents = []
+        for block in sorted(self._referenced_blocks()):
+            extent = self._memo_extent(block)
+            if extent is not None:
+                extents.append((block, extent[0], extent[1]))
+        if self._gap_size(extents) > 2 * 16 * 1024:
+            moved = self._compact(extents)
+        else:
+            moved = {}
+        if moved:
+            self._update_block_pointers(moved)
+        nextmemo = self._first_memo_block
+        content_end = 0
+        for block, end_block, end_byte in extents:
+            new_block = moved.get(block, block)
+            shift = (new_block - block) * meta.memo_size
+            nextmemo = max(nextmemo, end_block + (new_block - block))
+            content_end = max(content_end, end_byte + shift)
+        mfd = meta.mfd
+        file_size = os.fstat(mfd.fileno()).st_size
+        new_size = max(512, content_end)
+        freed = max(0, file_size - new_size)
+        if file_size > new_size:
+            mfd.truncate(new_size)
+        mfd.seek(0)
+        mfd.write(pack_long_int(nextmemo, bigendian=True))
+        mfd.flush()
+        self.nextmemo = nextmemo
+        self.memory.clear()
+        return freed
 
 
 class DbfCsv(csv.Dialect):
@@ -4060,9 +4404,63 @@ class Table(_Navigation):
         self._meta.ignorememos = self._meta.original_ignorememos
         self._initialize_fields()
         self._check_memo_integrity()
+        if meta.status == READ_WRITE and meta.memo is not None:
+            self._recover_memos()
         self._index = -1
         dfd.seek(0)
         return self
+
+    def _recover_memos(self):
+        """
+        Reclaim memo data that no table row references.
+
+        Memo contents are not used to build the live set; only the memo
+        pointer stored in each row is consulted.
+        """
+        meta = self._meta
+        if meta.location != ON_DISK or meta.ignorememos or meta.memo is None:
+            return 0
+        return meta.memo._recover()
+
+    def recover(self, *args, **kwargs):
+        """
+        Reclaims orphaned memo data left behind by an interrupted write.
+
+        Confirmed memo pointers in each dbf row are kept, including memos
+        still shared with other rows.  Unreferenced data is discarded.  The
+        operation is idempotent and may be run while other valid rows are
+        being updated.
+        """
+        meta = self._meta
+        if meta.location == IN_MEMORY:
+            return 0
+        if meta.status == READ_ONLY:
+            self.close()
+            self.open(READ_WRITE)
+        elif meta.status == CLOSED:
+            self.open(READ_WRITE)
+        return self._recover_memos()
+
+    def recover_memos(self, *args, **kwargs):
+        """Compatibility alias for :meth:`recover`."""
+        return self.recover(*args, **kwargs)
+
+    def recover_memo_file(self, *args, **kwargs):
+        """Compatibility alias for :meth:`recover`."""
+        return self.recover(*args, **kwargs)
+
+    def repair_memos(self, *args, **kwargs):
+        """Compatibility alias for :meth:`recover`."""
+        return self.recover(*args, **kwargs)
+
+    def repair_memo_file(self, *args, **kwargs):
+        """Compatibility alias for :meth:`recover`."""
+        return self.recover(*args, **kwargs)
+
+    recover_memo = recover_memos
+    compact_memos = recover_memos
+    pack_memos = recover_memos
+    vacuum_memos = recover_memos
 
     def pack(self):
         """

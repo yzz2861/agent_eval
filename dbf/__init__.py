@@ -71,6 +71,7 @@ from .utils import create_template, delete, field_names, is_deleted, recno
 from .utils import reset, source_table, undelete, write, Process, Templates
 from .utils import gather, scatter, scan, ensure_unicode, table_type
 from .utils import add_fields, delete_fields, export, from_csv
+from .utils import recover, recover_memo, recover_memos, repair_memos, recover_memo_file, repair_memo_file
 
 from .data_types import Char, Date, DateTime, Time, Logical, Quantum, Null
 from .data_types import NullDate, NullDateTime, NullTime, NullType, NoneType
@@ -92,6 +93,7 @@ api = fake_module('api',
     'FieldSpecError', 'NonUnicodeError', 'NotFoundError',
     'DbfWarning', 'Eof', 'Bof', 'DoNotIndex', 'FieldNameWarning', 'IndexLocation',
     'Process', 'Templates', 'CLOSED', 'READ_ONLY', 'READ_WRITE',
+    'recover', 'recover_memo', 'recover_memos', 'repair_memos', 'recover_memo_file', 'repair_memo_file',
     )
 
 api.register()
@@ -111,6 +113,7 @@ __all__ = (
         'NullDate', 'NullDateTime', 'NullTime', 'NullType', 'NoneType',
         'Vapor', 'Period', 'On', 'Off', 'Other', 'Truth', 'Falsth', 'Unknown',
         'pqlc',
+        'recover', 'recover_memo', 'recover_memos', 'repair_memos', 'recover_memo_file', 'repair_memo_file',
         'Table', 'Record', 'List', 'Index', 'Relation', 'Iter', 'IndexLocation',
         'CodePage', 'FieldnameList', 'RecordTemplate',
         'Db3Table', 'ClpTable', 'FpTable', 'VfpTable',

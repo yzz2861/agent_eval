@@ -323,6 +323,28 @@ def recno(record):
     """
     return record._recnum
 
+def recover(table_or_filename, dbf_type=None, **kwargs):
+    """
+    Reclaim memo data left by an interrupted write.
+
+    Accepts either a table or a table filename.  A filename is opened
+    read-write just for recovery and closed again afterwards.
+    """
+    if isinstance(table_or_filename, dbf.Table):
+        return table_or_filename.recover()
+    table = dbf.Table(table_or_filename, dbf_type=dbf_type, **kwargs)
+    table.open(dbf.READ_WRITE)
+    try:
+        return table.recover()
+    finally:
+        table.close()
+
+recover_memos = recover
+recover_memo = recover
+repair_memos = recover
+recover_memo_file = recover
+repair_memo_file = recover
+
 def rename_field(table_name, oldfield, newfield):
     """
     renames a field in a table
