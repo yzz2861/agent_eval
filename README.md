@@ -71,6 +71,48 @@ multiple threads and locks will ensure that file writes do not happen in
 parallel. When using with a `with` statement, make sure the `join` happens
 within it, compare `test.py`.
 
+## Delayed header updates and checkpoints
+With `rewrite_header_on_append=False`, appends are written immediately but the
+header is left unchanged until a checkpoint is requested. Explicit
+`checkpoint()` calls (and `update_header()`, `flush()`, and `sync()`) pin data
+and header in this order:
+
+1. flush and sync the appended data,
+2. rewrite the header with the new shape,
+3. flush and sync the header.
+
+Only after `checkpoint()` returns is the new shape durable and visible to a
+newly opened mapping. A mapping opened before the checkpoint keeps the shape
+it was created with:
+
+```python
+with NpyAppendArray(filename, rewrite_header_on_append=False) as npaa:
+    npaa.append(arr1)
+    first = npaa.checkpoint()
+    old_view = np.load(filename, mmap_mode="r")
+
+    npaa.append(arr2)
+    second = npaa.checkpoint()
+    new_view = np.load(filename, mmap_mode="r")
+
+assert first.shape == old_view.shape
+assert second.shape == new_view.shape
+```
+
+The returned checkpoint exposes `shape`, `data_length` (confirmed payload
+bytes), `watermark` (the confirmed end offset in the file), `header_size`,
+`file_size`, and `unannounced_bytes`. The same
+metadata can be read without touching the data region with
+`checkpoint_info(filename)`. `checkpoint_every=N` (also accepted as
+`checkpoint_interval=N`) enables automatic checkpoints every `N` appends.
+
+After an interrupted process, the header marks the last confirmed checkpoint.
+Complete items written after that header form an unannounced tail. `recover()`
+discards that tail by default so the file lands on the confirmed checkpoint;
+pass `include_unannounced_tail=True` to grow the shape over the complete tail
+instead. The returned `RecoveryInfo` reports both states through
+`checkpoint_shape`/`unannounced_shape` and their byte watermarks.
+
 Multithreaded writes are not the pinnacle of what is technically possible with
 modern operating systems. It would be highly desirable to use `async` file
 writes. However, although modules like `aiofile` exist, this is currently not
