@@ -52,6 +52,11 @@ try:
 except ImportError:
     from pickle import dumps, loads, HIGHEST_PROTOCOL as PICKLE_PROTOCOL
 
+try:
+    from cPickle import UnpicklingError
+except ImportError:
+    from pickle import UnpicklingError
+
 # some Python 3 vs 2 imports
 try:
     from collections import UserDict as DictClass
@@ -140,6 +145,373 @@ def decode_key(key):
 def identity(obj):
     """Identity f(x) = x function for encoding/decoding."""
     return obj
+
+
+class CorruptValueError(UnpicklingError, ValueError):
+    """A value in a resumable snapshot could not be decoded.
+
+    ``key`` is the decoded key when available (otherwise the stored key),
+    while ``position`` is the one-based position of the failed row.  The same
+    number can be passed to ``items_from``/``continue_at`` as the zero-based
+    starting position of the next row, so no preceding rows are decoded again.
+
+    The original exception is available as ``cause`` and, on Python 3, as the
+    exception's ``__cause__``.
+    """
+
+    def __init__(self, key, position, resume_at, cause, rowid=None,
+                 raw_key=None, raw_value=None, view=None, iterator=None,
+                 next_key=None, next_rowid=None):
+        self.key = key
+        self.failed_key = key
+        self.position = position
+        self.failed_position = position
+        self.ordinal = position
+        self.failed_ordinal = position
+        self.index = resume_at - 1
+        self.failed_index = resume_at - 1
+        self.offset = resume_at - 1
+        self.resume_at = resume_at
+        self.resume = resume_at
+        self.resume_position = resume_at
+        self.next_position = resume_at + 1
+        self.next_index = resume_at
+        self.next_ordinal = resume_at + 1
+        self.cause = cause
+        self.error = cause
+        self.rowid = rowid
+        self.raw_key = raw_key
+        self.raw_value = raw_value
+        self.failed_value = raw_value
+        self.view = view
+        self.snapshot = view
+        self.snapshot_view = view
+        self.iterator = iterator
+        self.next_key = next_key
+        self.next_rowid = next_rowid
+        self.resume_key = next_key
+        self.resume_rowid = next_rowid
+        self.bad_key = key
+        self.bad_position = position
+        self.continue_position = resume_at
+        UnpicklingError.__init__(self, 'cannot decode item with key %r at position %d: %s' % (
+            key, position, cause))
+
+    def __reduce__(self):
+        return (self.__class__, (self.key, self.position, self.resume_at,
+                                 self.cause, self.rowid, self.raw_key,
+                                 self.raw_value))
+
+    def resume_from(self, view=None):
+        """Return an iterator starting immediately after the failed row."""
+        if view is None:
+            view = self.view
+        if view is None:
+            raise ValueError('this error is not attached to a snapshot view')
+        on_error = self.iterator.on_error if self.iterator is not None else None
+        return view.items_from(self.resume_at, on_error=on_error)
+
+    continue_from = resume_from
+
+
+class SnapshotIterator(object):
+    """Lazily decode rows from an immutable :class:`SqliteSnapshot`."""
+
+    _SKIP = object()
+
+    def __init__(self, view, kind='items', on_error=None, start=0):
+        self.view = view
+        self.kind = kind
+        self.on_error = on_error
+        self.index = view._resolve_start(start)
+        self.position = self.index
+        self.errors = []
+        self.closed = False
+
+    @property
+    def resume_at(self):
+        return self.index
+
+    @property
+    def next_position(self):
+        return self.index + 1
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.closed:
+            raise StopIteration
+
+        while self.index < len(self.view):
+            index = self.index
+            self.index += 1
+            self.position = self.index
+            rowid, raw_key, raw_value = self.view._rows[index]
+            key = None
+
+            try:
+                if self.kind != 'values':
+                    key = self.view._store.decode_key(raw_key)
+
+                if self.kind == 'keys':
+                    return key
+
+                value = self.view._store.decode(raw_value)
+                if self.kind == 'values':
+                    return value
+                return key, value
+            except Exception as exc:
+                if key is None:
+                    try:
+                        key = self.view._store.decode_key(raw_key)
+                    except Exception:
+                        key = raw_key
+
+                next_key = None
+                next_rowid = None
+                if self.index < len(self.view):
+                    next_rowid, next_raw_key = self.view._rows[self.index][:2]
+                    try:
+                        next_key = self.view._store.decode_key(next_raw_key)
+                    except Exception:
+                        next_key = next_raw_key
+
+                error = CorruptValueError(
+                    key=key,
+                    position=index + 1,
+                    resume_at=self.index,
+                    cause=exc,
+                    rowid=rowid,
+                    raw_key=raw_key,
+                    raw_value=raw_value,
+                    view=self.view,
+                    iterator=self,
+                    next_key=next_key,
+                    next_rowid=next_rowid,
+                )
+                self.errors.append(error)
+                self.view.errors.append(error)
+                replacement = self._handle_error(error, exc)
+                if replacement is self._SKIP:
+                    continue
+                return replacement
+
+        raise StopIteration
+
+    next = __next__
+
+    def _handle_error(self, error, cause):
+        handler = self.on_error
+        if handler is None or handler is False or handler == 'strict':
+            raise cause
+        if handler is True or handler in ('raise', 'report', 'error'):
+            raise error from cause
+        if handler in ('skip', 'ignore', 'collect', 'quiet'):
+            return self._SKIP
+        if handler == 'stop':
+            raise StopIteration
+        if callable(handler):
+            result = handler(error)
+            if result is True or result in ('skip', 'ignore'):
+                return self._SKIP
+            if result is False or result is None:
+                raise error from cause
+            return result
+        raise ValueError('unknown corruption handler: %r' % (handler,))
+
+    def _advance(self, count):
+        """Consume up to count entries and return the number actually consumed."""
+        consumed = 0
+        while consumed < count:
+            try:
+                next(self)
+            except StopIteration:
+                break
+            consumed += 1
+        return consumed
+
+    def resume(self):
+        """Return this iterator; after an error it already points at the next row."""
+        return self
+
+    def continue_from(self, position=None, **kwargs):
+        if position is None:
+            position = self.index
+        kwargs.setdefault('on_error', self.on_error)
+        return self.view.items_from(position, **kwargs)
+
+    def close(self):
+        self.closed = True
+        return None
+
+
+class SqliteSnapshot(object):
+    """An immutable, lazily-decoded view of a :class:`SqliteDict`.
+
+    Creating a snapshot reads the stored key/value blobs exactly once.  The
+    rows are not decoded until they are consumed, and later writes through
+    other connections do not alter this view.
+    """
+
+    def __init__(self, store, on_error=None):
+        if store.conn is None:
+            raise RuntimeError('cannot snapshot a closed SqliteDict')
+        GET_ITEMS = 'SELECT rowid, key, value FROM "%s" ORDER BY rowid' % store.tablename
+        self._store = store
+        self._rows = list(store.conn.select(GET_ITEMS))
+        self.on_error = on_error
+        self.errors = []
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __iter__(self):
+        return self.iterkeys()
+
+    def __contains__(self, key):
+        encoded = self._store.encode_key(key)
+        return any(row[1] == encoded for row in self._rows)
+
+    def __getitem__(self, key):
+        encoded = self._store.encode_key(key)
+        for rowid, raw_key, raw_value in self._rows:
+            if raw_key == encoded:
+                try:
+                    return self._store.decode(raw_value)
+                except Exception as exc:
+                    index = self._rows.index((rowid, raw_key, raw_value))
+                    error = CorruptValueError(
+                        key=key, position=index + 1, resume_at=index + 1,
+                        cause=exc, rowid=rowid, raw_key=raw_key,
+                        raw_value=raw_value, view=self)
+                    self.errors.append(error)
+                    raise error from exc
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def close(self):
+        """Release the view reference; snapshots do not hold SQLite locks."""
+        self._rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
+    def _resolve_start(self, start):
+        if start is None:
+            return 0
+        if isinstance(start, CorruptValueError):
+            return start.resume_at
+        if hasattr(start, 'resume_at'):
+            return int(start.resume_at)
+        if isinstance(start, int):
+            if start < 0:
+                raise ValueError('snapshot position cannot be negative')
+            return min(start, len(self._rows))
+
+        encoded = self._store.encode_key(start)
+        for index, row in enumerate(self._rows):
+            if row[1] == encoded:
+                return index
+        raise KeyError(start)
+
+    def _new_iterator(self, kind, on_error=None, start=0):
+        if on_error is None:
+            on_error = self.on_error
+        iterator = SnapshotIterator(self, kind=kind, on_error=on_error,
+                                    start=start)
+        return iterator
+
+    def iterkeys(self, on_error=None, start=None, **kwargs):
+        on_error, _, start = _snapshot_kwargs(on_error, None, start, kwargs)
+        return self._new_iterator('keys', on_error=on_error, start=start)
+
+    def itervalues(self, on_error=None, start=None, **kwargs):
+        on_error, _, start = _snapshot_kwargs(on_error, None, start, kwargs)
+        return self._new_iterator('values', on_error=on_error, start=start)
+
+    def iteritems(self, on_error=None, start=None, **kwargs):
+        on_error, _, start = _snapshot_kwargs(on_error, None, start, kwargs)
+        return self._new_iterator('items', on_error=on_error, start=start)
+
+    def keys(self, **kwargs):
+        return self.iterkeys(**kwargs)
+
+    def values(self, **kwargs):
+        return self.itervalues(**kwargs)
+
+    def items(self, **kwargs):
+        return self.iteritems(**kwargs)
+
+    def items_from(self, position=None, on_error=None, **kwargs):
+        """Iterate items beginning at a resume position (or key)."""
+        if 'start' in kwargs or 'position' in kwargs or 'resume_at' in kwargs:
+            if position is not None:
+                raise TypeError('position specified more than once')
+            if 'start' in kwargs:
+                position = kwargs.pop('start')
+            elif 'position' in kwargs:
+                position = kwargs.pop('position')
+            else:
+                position = kwargs.pop('resume_at')
+        return self.iteritems(on_error=on_error, start=position, **kwargs)
+
+    iteritems_from = items_from
+    items_at = items_from
+    iter_from = items_from
+    items_after = items_from
+    continue_at = items_from
+    continue_from = items_from
+    resume = items_from
+    scan = items_from
+
+
+Snapshot = SqliteSnapshot
+ReadSnapshot = SqliteSnapshot
+CorruptionError = CorruptValueError
+CorruptItemError = CorruptValueError
+
+
+def _snapshot_kwargs(on_error, snapshot, start, kwargs):
+    """Normalize friendly aliases used by the resumable traversal API."""
+    kwargs = dict(kwargs)
+    for name in ('on_corruption', 'corruption_handler', 'error_handler',
+                 'on_decode_error', 'decode_error', 'corrupt', 'error',
+                 'handler'):
+        if name in kwargs:
+            if on_error is not None:
+                raise TypeError('on_error specified more than once')
+            on_error = kwargs.pop(name)
+    for name in ('resume_at', 'resume', 'resume_position', 'position',
+                 'start_at', 'from_position', 'start_position', 'offset',
+                 'after'):
+        if name in kwargs:
+            if start is not None:
+                raise TypeError('start specified more than once')
+            start = kwargs.pop(name)
+    for name in ('start_key', 'resume_key', 'after_key'):
+        if name not in kwargs:
+            continue
+        if start is not None:
+            raise TypeError('start specified more than once')
+        start = kwargs.pop(name)
+    strict = kwargs.pop('strict', None)
+    if strict is not None:
+        if strict:
+            on_error = 'strict'
+        elif on_error is None:
+            on_error = 'skip'
+    if kwargs:
+        raise TypeError('unexpected arguments: %s' % ', '.join(sorted(kwargs)))
+    return on_error, snapshot, start
 
 
 class SqliteDict(DictClass):
@@ -270,29 +642,86 @@ class SqliteDict(DictClass):
         # Explicit better than implicit and bla bla
         return True if m is not None else False
 
-    def iterkeys(self):
+    def _iterkeys_strict(self):
         GET_KEYS = 'SELECT key FROM "%s" ORDER BY rowid' % self.tablename
         for key in self.conn.select(GET_KEYS):
             yield self.decode_key(key[0])
 
-    def itervalues(self):
+    def _itervalues_strict(self):
         GET_VALUES = 'SELECT value FROM "%s" ORDER BY rowid' % self.tablename
         for value in self.conn.select(GET_VALUES):
             yield self.decode(value[0])
 
-    def iteritems(self):
+    def _iteritems_strict(self):
         GET_ITEMS = 'SELECT key, value FROM "%s" ORDER BY rowid' % self.tablename
         for key, value in self.conn.select(GET_ITEMS):
             yield self.decode_key(key), self.decode(value)
 
-    def keys(self):
-        return self.iterkeys()
+    def snapshot(self, on_error=None):
+        """Return an immutable, lazily-decoded view of the current rows.
 
-    def values(self):
-        return self.itervalues()
+        A snapshot reads the stored blobs once when it is created.  It can be
+        traversed again from any reported resume position while later writes
+        continue through other connections.
 
-    def items(self):
-        return self.iteritems()
+        The default traversal remains strict.  Pass ``on_error='report'`` (or
+        ``'skip'``) to the snapshot's ``items()`` method to opt into corruption
+        reporting.  The reporting mode raises :class:`CorruptValueError`, whose
+        ``key`` and ``resume_at`` attributes identify the failure and the row
+        from which traversal can continue.
+        """
+        return SqliteSnapshot(self, on_error=on_error)
+
+    read_snapshot = snapshot
+    read_view = snapshot
+    open_snapshot = snapshot
+
+    def iterkeys(self, on_error=None, snapshot=None, start=None, **kwargs):
+        on_error, snapshot, start = _snapshot_kwargs(
+            on_error, snapshot, start, kwargs)
+        if on_error is None and snapshot is None and start is None:
+            return self._iterkeys_strict()
+        view = snapshot if isinstance(snapshot, SqliteSnapshot) else self.snapshot()
+        return view.iterkeys(on_error=on_error, start=start)
+
+    def itervalues(self, on_error=None, snapshot=None, start=None, **kwargs):
+        on_error, snapshot, start = _snapshot_kwargs(
+            on_error, snapshot, start, kwargs)
+        if on_error is None and snapshot is None and start is None:
+            return self._itervalues_strict()
+        view = snapshot if isinstance(snapshot, SqliteSnapshot) else self.snapshot()
+        return view.itervalues(on_error=on_error, start=start)
+
+    def iteritems(self, on_error=None, snapshot=None, start=None, **kwargs):
+        on_error, snapshot, start = _snapshot_kwargs(
+            on_error, snapshot, start, kwargs)
+        if on_error is None and snapshot is None and start is None:
+            return self._iteritems_strict()
+        if isinstance(snapshot, SqliteSnapshot):
+            view = snapshot
+        elif isinstance(start, CorruptValueError) and start.view is not None:
+            view = start.view
+        else:
+            view = self.snapshot()
+        return view.iteritems(on_error=on_error, start=start)
+
+    def keys(self, **kwargs):
+        return self.iterkeys(**kwargs)
+
+    def values(self, **kwargs):
+        return self.itervalues(**kwargs)
+
+    def items(self, **kwargs):
+        return self.iteritems(**kwargs)
+
+    def iteritems_resumable(self, on_error='report', **kwargs):
+        """Convenience wrapper for a snapshot scan with corruption reporting."""
+        kwargs['snapshot'] = True
+        return self.iteritems(on_error=on_error, **kwargs)
+
+    items_resumable = iteritems_resumable
+    resumable_items = iteritems_resumable
+    scan_items = iteritems_resumable
 
     def __contains__(self, key):
         HAS_ITEM = 'SELECT 1 FROM "%s" WHERE key = ?' % self.tablename

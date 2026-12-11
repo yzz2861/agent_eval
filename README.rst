@@ -60,6 +60,41 @@ Read
     >>>
     >>> db.close()
 
+Resumable snapshots and corrupt values
+---------------------------------------
+
+Normal ``items()``, ``keys()``, and ``values()`` traversal stays strict: if a
+stored value cannot be decoded, the original decoding error is raised and the
+traversal ends.  When a full scan must survive old or damaged values, create a
+snapshot and opt into corruption reporting.  The snapshot stores the raw rows
+once, so continuing it does not read or decode rows that were already delivered,
+and writes made through other connections do not change the snapshot.
+
+.. code-block:: python
+
+    from sqlitedict import CorruptValueError, SqliteDict
+
+    db = SqliteDict('example.sqlite')
+    view = db.snapshot()
+    delivered = []
+    iterator = view.items(on_error='report')
+    try:
+        for key, value in iterator:
+            delivered.append((key, value))
+    except CorruptValueError as error:
+        print(error.key)          # the key whose value could not be decoded
+        print(error.position)     # one-based position of the failed row
+        print(error.resume_at)    # position of the following row
+
+    # Continue the same snapshot.  Nothing before resume_at is decoded again.
+    for key, value in view.items_from(error.resume_at):
+        delivered.append((key, value))
+
+Use ``on_error='skip'`` to omit damaged rows while scanning, or pass a callable
+to decide per error.  ``item.key``, ``item.position``, ``item.resume_at``,
+``item.next_key``, and ``item.cause`` describe the failure.  The iterator itself
+can also be resumed with ``next()`` after catching ``CorruptValueError``.
+
 Efficiency
 ----------
 
