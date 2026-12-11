@@ -1,5 +1,12 @@
 from __future__ import print_function, unicode_literals, absolute_import
-from .headers import get_headers
+from .headers import (
+    DEFAULT_ORIGINAL_LANGUAGE,
+    HeaderLocation,
+    LocalizedHeader,
+    RPMTAG_DESCRIPTION,
+    RPMTAG_SUMMARY,
+    get_headers,
+)
 import sys
 import io
 import gzip
@@ -136,6 +143,56 @@ class RPMFile(object):
     def headers(self):
         "RPM headers"
         return self._headers
+
+    def read_languages(self):
+        """Return the complete language table without loading payload data."""
+        return self._headers.read_languages()
+
+    def read_localized_header(
+        self,
+        tag,
+        language=None,
+        fallback_language=None,
+        fallback_languages=None,
+        original_language=DEFAULT_ORIGINAL_LANGUAGE,
+    ):
+        key = self._headers.get_entry(tag).key if isinstance(tag, int) else tag
+        if fallback_language is not None and fallback_languages is None:
+            fallback_languages = fallback_language
+        return self._headers.read_i18n(
+            key,
+            languages=language,
+            fallback_languages=fallback_languages,
+            original_language=original_language,
+        )
+
+    def read_title(
+        self,
+        language=None,
+        fallback_language=None,
+        fallback_languages=None,
+        original_language=DEFAULT_ORIGINAL_LANGUAGE,
+    ):
+        return self.read_localized_header(
+            RPMTAG_SUMMARY,
+            language=language,
+            fallback_language=fallback_language,
+            fallback_languages=fallback_languages,
+            original_language=original_language,
+        )
+
+    get_languages = read_languages
+    read_language_list = read_languages
+    get_title = read_title
+
+    def read_description(self, **kwargs):
+        return self.read_localized_header(RPMTAG_DESCRIPTION, **kwargs)
+
+    def read_summary(self, **kwargs):
+        return self.read_localized_header(RPMTAG_SUMMARY, **kwargs)
+
+    get_description = read_description
+    get_summary = read_summary
 
     def __enter__(self):
         return self

@@ -42,6 +42,26 @@ with rpmfile.open('file.rpm') as rpm:
         print(member)
 ```
 
+## Localized headers
+
+I18N RPM tags such as `summary` can contain one value for each language in the
+`headeri18ntable`. Use `read_title()` to select a language with explicit
+fallback handling. The result also includes the original value, every confirmed
+translation, languages whose values could not be verified, and the absolute
+location of the selected value in the RPM.
+
+```python
+with rpmfile.open('file.rpm') as rpm:
+    languages = rpm.read_languages()
+    title = rpm.read_title(language='zh_CN', fallback_language='en_US')
+    print(title.value, title.language, title.original_value)
+    print(title.unconfirmed_languages, title.location.value_start)
+```
+
+Header values are loaded lazily. In particular, reading the language table and
+an I18N title does not read binary tags such as the package icon, and title
+locations are available before the compressed payload is opened.
+
 ## Command line usage
 
 You can use `rpmfile` via it's module invocation or via `rpmfile` command if
