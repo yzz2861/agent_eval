@@ -77,6 +77,33 @@ alpharep_generators = [
 pass_alpharep = parameterize(['alpharep'], alpharep_generators)
 
 
+def build_link_chain_fixture(count=128, payload_size=1 << 20, cycle=False):
+    """
+    Create a zip file with a chain of ``count`` symlinks, a large
+    unrelated payload, and a plain target file.
+
+    ``link-0000`` points to ``link-0001`` and so on; the last link
+    points to ``target.txt``. When ``cycle`` is set, the last link
+    instead points back to the penultimate one, so the final two
+    links form a cycle.
+    """
+    data = io.BytesIO()
+    zf = zipfile.ZipFile(data, "w")
+    zf.writestr("payload.bin", b"x" * payload_size)
+    for index in range(count):
+        if cycle and index == count - 1:
+            target = f"link-{count - 2:04d}"
+        elif index + 1 < count:
+            target = f"link-{index + 1:04d}"
+        else:
+            target = "target.txt"
+        zf.writestr(f"link-{index:04d}", target.encode("utf-8"))
+        _make_link(zf.infolist()[-1])
+    zf.writestr("target.txt", b"content of target")
+    zf.filename = "linkchain.zip"
+    return zf
+
+
 class TestPath(unittest.TestCase):
     def zipfile_ondisk(self, alpharep):
         tmpdir = pathlib.Path(self.enterContext(temp_dir()))
@@ -581,6 +608,144 @@ class TestPath(unittest.TestCase):
         root = zipfile.Path(alpharep)
         assert not root.joinpath('a.txt').is_symlink()
         assert root.joinpath('n.txt').is_symlink()
+
+    @staticmethod
+    def track_reads(zf):
+        """
+        Patch zf to record the names opened for reading. Return the
+        list of opened names and a function to get an entry's size.
+        """
+        opened = []
+        orig_open = zf.open
+        orig_getinfo = zf.getinfo
+
+        def tracking_open(name, *args, **kwargs):
+            opened.append(name)
+            return orig_open(name, *args, **kwargs)
+
+        zf.open = tracking_open
+        return opened, lambda name: orig_getinfo(name).file_size
+
+    @pass_alpharep
+    def test_readlink(self, alpharep):
+        root = zipfile.Path(alpharep)
+        link = root.joinpath('n.txt')
+        assert link.readlink() == root.joinpath('a.txt')
+        # the link's own bytes remain readable without following it
+        assert link.read_bytes() == b'a.txt'
+
+    @pass_alpharep
+    def test_readlink_not_a_symlink(self, alpharep):
+        root = zipfile.Path(alpharep)
+        with self.assertRaises(ValueError):
+            root.joinpath('a.txt').readlink()
+
+    @pass_alpharep
+    def test_readlink_missing(self, alpharep):
+        root = zipfile.Path(alpharep)
+        with self.assertRaises(FileNotFoundError):
+            root.joinpath('missing.txt').readlink()
+
+    @pass_alpharep
+    def test_resolve(self, alpharep):
+        root = zipfile.Path(alpharep)
+        resolved = root.joinpath('n.txt').resolve()
+        assert resolved == root.joinpath('a.txt')
+        assert resolved.read_bytes() == b'content of a'
+        # a plain file resolves to itself
+        assert root.joinpath('a.txt').resolve() == root.joinpath('a.txt')
+
+    def test_resolve_relative_links(self):
+        data = io.BytesIO()
+        zf = self.enterContext(zipfile.ZipFile(data, "w"))
+        zf.writestr("a.txt", b"content of a")
+        zf.writestr("b/c.txt", b"content of c")
+        zf.writestr("b/n.txt", b"c.txt")
+        _make_link(zf.infolist()[-1])
+        zf.writestr("b/up.txt", b"../a.txt")
+        _make_link(zf.infolist()[-1])
+        zf.filename = ''
+        root = zipfile.Path(zf)
+        # targets are resolved relative to the link's directory
+        assert root.joinpath('b/n.txt').readlink() == root.joinpath('b/c.txt')
+        assert root.joinpath('b/n.txt').resolve() == root.joinpath('b/c.txt')
+        assert root.joinpath('b/up.txt').resolve() == root.joinpath('a.txt')
+
+    def test_resolve_missing(self):
+        data = io.BytesIO()
+        zf = self.enterContext(zipfile.ZipFile(data, "w"))
+        zf.writestr("n.txt", b"gone.txt")
+        _make_link(zf.infolist()[-1])
+        zf.filename = ''
+        root = zipfile.Path(zf)
+        with self.assertRaises(FileNotFoundError) as ctx:
+            root.joinpath('n.txt').resolve()
+        assert 'gone.txt' in str(ctx.exception)
+
+    def test_resolve_loop(self):
+        data = io.BytesIO()
+        zf = self.enterContext(zipfile.ZipFile(data, "w"))
+        zf.writestr("loop1.txt", b"loop2.txt")
+        _make_link(zf.infolist()[-1])
+        zf.writestr("loop2.txt", b"loop1.txt")
+        _make_link(zf.infolist()[-1])
+        zf.filename = ''
+        root = zipfile.Path(zf)
+        with self.assertRaises(RuntimeError) as ctx:
+            root.joinpath('loop1.txt').resolve()
+        message = str(ctx.exception)
+        assert 'loop1.txt' in message and 'loop2.txt' in message
+
+    def test_resolve_outside_archive(self):
+        data = io.BytesIO()
+        zf = self.enterContext(zipfile.ZipFile(data, "w"))
+        zf.writestr("abs.txt", b"/etc/passwd")
+        _make_link(zf.infolist()[-1])
+        zf.writestr("esc.txt", b"../../etc/passwd")
+        _make_link(zf.infolist()[-1])
+        zf.filename = ''
+        root = zipfile.Path(zf)
+        for name in ('abs.txt', 'esc.txt'):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    root.joinpath(name).readlink()
+                with self.assertRaises(ValueError):
+                    root.joinpath(name).resolve()
+
+    def test_resolve_long_chain(self):
+        """
+        A long chain of links resolves to the final target, examining
+        each reached link at most once and reading only the links.
+        """
+        zf = build_link_chain_fixture()
+        root = zipfile.Path(zf)
+        opened, sizeof = self.track_reads(zf)
+        resolved = root.joinpath('link-0000').resolve()
+        traversal_reads = list(opened)
+        assert resolved == root.joinpath('target.txt')
+        assert resolved.read_bytes() == b'content of target'
+        # each of the 128 links was read exactly once, nothing else
+        assert len(traversal_reads) == 128
+        assert len(set(traversal_reads)) == len(traversal_reads)
+        assert 'payload.bin' not in traversal_reads
+        # traversal reads stay well under 64 KiB despite the 1 MiB payload
+        assert sum(map(sizeof, traversal_reads)) <= 64 * 1024
+
+    def test_resolve_long_chain_tail_cycle(self):
+        """
+        When the final two links form a cycle, resolve reports where
+        the chain loops back without re-reading any link.
+        """
+        zf = build_link_chain_fixture(cycle=True)
+        root = zipfile.Path(zf)
+        opened, sizeof = self.track_reads(zf)
+        with self.assertRaises(RuntimeError) as ctx:
+            root.joinpath('link-0000').resolve()
+        assert 'link-0126' in str(ctx.exception)
+        # each reached link was examined at most once
+        assert len(opened) == 128
+        assert len(set(opened)) == len(opened)
+        assert sum(map(sizeof, opened)) <= 64 * 1024
 
     @pass_alpharep
     def test_relative_to(self, alpharep):

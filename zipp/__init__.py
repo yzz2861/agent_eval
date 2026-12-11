@@ -80,6 +80,48 @@ def _difference(minuend, subtrahend):
     return itertools.filterfalse(set(subtrahend).__contains__, minuend)
 
 
+def _contained_target(link_at, target):
+    """
+    Resolve the target recorded in the link at ``link_at`` to a name
+    relative to the root of the archive.
+
+    Only targets located within the logical directory of the current
+    archive are valid.
+
+    >>> _contained_target('n.txt', 'a.txt')
+    'a.txt'
+    >>> _contained_target('b/n.txt', 'c.txt')
+    'b/c.txt'
+    >>> _contained_target('b/n.txt', '../a.txt')
+    'a.txt'
+    >>> _contained_target('b/n.txt', 'd/')
+    'b/d/'
+
+    Absolute targets and targets that escape the archive are rejected.
+
+    >>> _contained_target('n.txt', '/etc/passwd')
+    Traceback (most recent call last):
+    ...
+    ValueError: Link target '/etc/passwd' points outside the archive
+    >>> _contained_target('n.txt', '../escape.txt')
+    Traceback (most recent call last):
+    ...
+    ValueError: Link target '../escape.txt' points outside the archive
+    >>> _contained_target('b/n.txt', '../../escape.txt')
+    Traceback (most recent call last):
+    ...
+    ValueError: Link target '../../escape.txt' points outside the archive
+    """
+    if target.startswith(posixpath.sep):
+        raise ValueError(f"Link target {target!r} points outside the archive")
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(link_at), target))
+    if resolved == '..' or resolved.startswith('..' + posixpath.sep):
+        raise ValueError(f"Link target {target!r} points outside the archive")
+    if target.endswith(posixpath.sep):
+        resolved += posixpath.sep
+    return resolved
+
+
 class InitializedState:
     """
     Mix-in to save the initialization state for pickling.
@@ -408,6 +450,62 @@ class Path:
         info = self.root.getinfo(self.at)
         mode = info.external_attr >> 16
         return stat.S_ISLNK(mode)
+
+    def _read_link_target(self):
+        """
+        Return the raw target recorded in this link.
+        """
+        return self.read_bytes().decode('utf-8')
+
+    def readlink(self):
+        """
+        Return a Path to the target of this symlink.
+
+        The target is resolved relative to the link's directory and
+        must remain within the archive. It is not resolved further;
+        use :meth:`resolve` to follow a chain of links. The link's
+        own bytes remain available separately through
+        :meth:`read_bytes`.
+        """
+        if not self.exists():
+            raise FileNotFoundError(self)
+        if not self.is_symlink():
+            raise ValueError(f"Not a symlink: {self}")
+        return self._next(_contained_target(self.at, self._read_link_target()))
+
+    def resolve(self):
+        """
+        Follow in-archive symlinks to the final readable target.
+
+        Return a Path to the first entry reached that is not a link.
+        Each link in the chain is examined at most once and only the
+        links themselves are read.
+
+        Raise FileNotFoundError at the first missing target,
+        RuntimeError if the chain loops back on itself, and
+        ValueError if a target points outside the archive.
+        """
+        seen = set()
+        chain = []
+        current = self
+        while True:
+            at = current.at
+            if at in seen:
+                raise RuntimeError(
+                    f"Symlink loop detected resolving {self.at!r}: "
+                    + ' -> '.join(map(repr, [*chain, at]))
+                )
+            seen.add(at)
+            if current.is_dir():
+                if at and not current.exists():
+                    raise FileNotFoundError(current)
+                return current
+            if not current.exists():
+                raise FileNotFoundError(current)
+            if not current.is_symlink():
+                return current
+            chain.append(at)
+            current = current._next(_contained_target(at, current._read_link_target()))
 
     def glob(self, pattern):
         if not pattern:
