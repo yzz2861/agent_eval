@@ -19,7 +19,9 @@ and multi-thread access support::
 >>> print mydict['some_key']
 >>> print len(mydict) # etc... all dict functions work
 
-Pickle is used internally to serialize the values. Keys are strings.
+Pickle is used internally to serialize the values. Text keys are stored
+verbatim; other pickleable key types are supported with explicit type
+identity, so keys such as 17, "17", and b"17" do not collide.
 
 If you don't use autocommit (default is no autocommit for performance), then
 don't forget to call `mydict.commit()` when done with a transaction.
@@ -127,14 +129,54 @@ def decode(obj):
     return loads(bytes(obj))
 
 
+_TYPED_KEY_PREFIX = b'b\x00sqlitedict-typed-key\x00'
+
+
 def encode_key(key):
-    """Serialize a key using pickle + base64 encoding to text accepted by SQLite."""
-    return b64encode(dumps(key, protocol=PICKLE_PROTOCOL)).decode("ascii")
+    """Encode a key while preserving the historical text-key representation.
+
+    Text keys are stored verbatim, so databases written before typed key
+    support remain readable without migration.  All other key types are
+    pickled into a BLOB with a private prefix.  SQLite keeps TEXT and BLOB
+    primary keys distinct, which prevents values such as ``17`` (integer),
+    ``"17"`` (text), and ``b"17"`` (bytes) from colliding.
+    """
+    if isinstance(key, str):
+        return key
+    return _TYPED_KEY_PREFIX + dumps(key, protocol=PICKLE_PROTOCOL)
 
 
 def decode_key(key):
-    """Deserialize a key retrieved from SQLite."""
+    """Decode a key retrieved from SQLite.
+
+    Unprefixed TEXT keys are historical text keys and are returned as-is.
+    Unprefixed BLOBs are treated as legacy raw bytes keys.  Pickled typed
+    keys are decoded back to their original Python type.
+    """
+    if isinstance(key, str):
+        return key
+
+    if not isinstance(key, (bytes, bytearray, memoryview)):
+        return key
+
+    key = bytes(key)
+    if key.startswith(_TYPED_KEY_PREFIX):
+        return loads(key[len(_TYPED_KEY_PREFIX):])
+    return key
+
+
+def encode_key_pickled(key):
+    """Legacy key encoder: pickle every key, then base64-encode it as text."""
+    return b64encode(dumps(key, protocol=PICKLE_PROTOCOL)).decode("ascii")
+
+
+def decode_key_pickled(key):
+    """Legacy counterpart of :func:`encode_key_pickled`."""
     return loads(b64decode(key.encode("ascii")))
+
+
+_encode_key_typed = encode_key
+_decode_key_typed = decode_key
 
 
 def identity(obj):
@@ -147,8 +189,9 @@ class SqliteDict(DictClass):
 
     def __init__(self, filename=None, tablename='unnamed', flag='c',
                  autocommit=False, journal_mode="DELETE", encode=encode,
-                 decode=decode, encode_key=identity, decode_key=identity,
-                 timeout=5, outer_stack=True):
+                 decode=decode, encode_key=None, decode_key=None,
+                 timeout=5, outer_stack=True, key_identity=None,
+                 typed_keys=None):
         """
         Initialize a thread-safe sqlite-backed dictionary. The dictionary will
         be a table `tablename` in database file `filename`. A single file (=database)
@@ -183,6 +226,14 @@ class SqliteDict(DictClass):
         object.
         The default is to use pickle.
 
+        The `key_identity` parameter controls how keys are stored.  By default
+        (``None`` or ``'typed'``), text keys keep their historical verbatim
+        representation while non-text keys are stored with an explicit type
+        marker.  Pass ``'text'`` (or ``False``) for the historical identity
+        behavior, where all keys are passed directly to SQLite.  Explicit
+        `encode_key`/`decode_key` callables take precedence over this option.
+        `typed_keys` is an alias for `key_identity`.
+
         The `timeout` defines the maximum time (in seconds) to wait for initial Thread startup.
 
         """
@@ -209,6 +260,38 @@ class SqliteDict(DictClass):
         # Use standard SQL escaping of double quote characters in identifiers, by doubling them.
         # See https://github.com/RaRe-Technologies/sqlitedict/pull/113
         self.tablename = tablename.replace('"', '""')
+
+        if typed_keys is not None:
+            key_identity = typed_keys
+        if key_identity is None:
+            key_identity = 'typed'
+        if key_identity is identity:
+            key_identity = 'text'
+        elif key_identity in (_encode_key_typed, _decode_key_typed):
+            key_identity = 'typed'
+        if key_identity in (True, 'typed', 'type', 'strict', 'auto'):
+            typed_keys = True
+        elif key_identity in (False, 'text', 'legacy', 'identity'):
+            typed_keys = False
+        else:
+            raise ValueError("Unrecognized key_identity: %s" % key_identity)
+        self.key_identity = 'typed' if typed_keys else 'text'
+
+        if encode_key is None and decode_key is None:
+            if typed_keys:
+                encode_key, decode_key = _encode_key_typed, _decode_key_typed
+            else:
+                encode_key = decode_key = identity
+        elif encode_key is None:
+            if typed_keys and decode_key is _decode_key_typed:
+                encode_key = _encode_key_typed
+            else:
+                encode_key = identity
+        elif decode_key is None:
+            if typed_keys and encode_key is _encode_key_typed:
+                decode_key = _decode_key_typed
+            else:
+                decode_key = identity
 
         self.autocommit = autocommit
         self.journal_mode = journal_mode

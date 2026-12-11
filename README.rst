@@ -122,7 +122,10 @@ where we did not specify a table name.
 Serialization
 -------------
 
-Keys are strings. Values are any serializeable object.
+Values are any serializeable object. Text keys are stored verbatim, keeping
+databases written by older versions readable. Other pickleable key types are
+stored with an explicit type marker, so keys such as ``17`` (integer),
+``"17"`` (text), and ``b"17"`` (bytes) remain distinct across reopens.
 
 By default Pickle is used internally to (de)serialize the values.
 
@@ -151,9 +154,13 @@ It's also possible to use a custom (de)serializer for keys to allow non-string k
 
 .. code-block:: python
 
-    >>> # Use key encoding instead of default string keys only
+    >>> # Typed key encoding is enabled by default; it preserves old text keys
     >>> from sqlitedict import encode_key, decode_key
     >>> with SqliteDict("example.sqlite", encode_key=encode_key, decode_key=decode_key) as mydict:
+    ...     pass
+    >>>
+    >>> # Explicit legacy text-only identity behavior
+    >>> with SqliteDict("example.sqlite", key_identity="text") as mydict:
     ...     pass
 
 More
