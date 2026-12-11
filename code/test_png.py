@@ -19,6 +19,7 @@ import glob
 import io
 import itertools
 import os
+import struct
 import sys
 
 # http://www.python.org/doc/2.4.4/lib/module-unittest.html
@@ -64,6 +65,18 @@ def topngbytes(name, rows, x, y, **k):
         w.write(f.getvalue())
         w.close()
     return f.getvalue()
+
+
+def raw_png(width, height, raw):
+    """Build an 8-bit greyscale PNG with exactly `raw` as its IDAT data."""
+    def chunks():
+        yield b"IHDR", struct.pack("!2I5B", width, height, 8, 0, 0, 0, 0)
+        yield b"IDAT", zlib.compress(bytes(raw), 0)
+        yield b"IEND", b""
+
+    out = BytesIO()
+    png.write_chunks(out, chunks())
+    return out.getvalue()
 
 
 def mycallersname():
@@ -849,6 +862,58 @@ class Test(unittest.TestCase):
             return (chunk[0], data)
 
         self.assertRaises(png.FormatError, read_modify_chunks, truncate_idat)
+
+    def test_stream_tail_validation(self):
+        """Rows past the declared height must not be yielded, and rows
+        that end early must report the same input row position through
+        both the row and direct-pixel entry points.
+        """
+        width, height = 64, 1024
+
+        def rows(count):
+            raw = bytearray()
+            for y in range(count):
+                raw.append(0)
+                raw.extend([y & 0xFF] * width)
+            return raw
+
+        def consume(raw, entry):
+            reader = png.Reader(bytes=raw_png(width, height, raw))
+            w, h, pixels, info = getattr(reader, entry)()
+            got = []
+            error = None
+            try:
+                for row in pixels:
+                    got.append(row)
+            except png.FormatError as e:
+                error = str(e)
+            return w, h, len(got), error
+
+        cases = {
+            "normal": rows(height),
+            "short": rows(height - 1),
+            "incomplete": rows(height - 1) + b"\x00" + b"\x55" * 31,
+            "extra": rows(height + 1),
+        }
+        results = {
+            name: [consume(raw, entry) for entry in ("read", "asDirect")]
+            for name, raw in cases.items()
+        }
+
+        self.assertEqual(results["normal"], [(64, 1024, 1024, None)] * 2)
+        self.assertEqual(results["short"][0][0:3], (64, 1024, 1023))
+        self.assertEqual(results["incomplete"][0][0:3], (64, 1024, 1023))
+        self.assertEqual(results["extra"][0][0:3], (64, 1024, 1024))
+        for name in ("short", "incomplete", "extra"):
+            read_result, direct_result = results[name]
+            self.assertEqual(read_result, direct_result)
+            self.assertIsNotNone(read_result[3])
+        self.assertIn("Not enough rows", results["short"][0][3])
+        self.assertIn("incomplete row 1023", results["incomplete"][0][3])
+        self.assertIn("input row 1024", results["incomplete"][0][3])
+        self.assertIn("Too many rows", results["extra"][0][3])
+        self.assertIn("extra row 1024", results["extra"][0][3])
+        self.assertIn("input row 1025", results["extra"][0][3])
 
     def test_bad_filter(self):
         """Test file that contains impossible filter type."""

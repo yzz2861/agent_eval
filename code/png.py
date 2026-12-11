@@ -1584,20 +1584,41 @@ class Reader:
         # The previous (reconstructed) scanline.
         # None indicates first line of image.
         recon = None
+        row = 0
         for some_bytes in byte_blocks:
             a.extend(some_bytes)
             while len(a) >= rb + 1:
+                if row >= self.height:
+                    raise FormatError(
+                        "Too many rows in decompressed IDAT chunk: "
+                        "expected %d, extra row %d (input row %d)."
+                        % (self.height, row, row + 1))
                 filter_type = a[0]
                 scanline = a[1: rb + 1]
                 del a[: rb + 1]
                 recon = self.undo_filter(filter_type, scanline, recon)
                 yield recon
+                row += 1
         if len(a) != 0:
             # :file:format We get here with a file format error:
             # when the available bytes (after decompressing) do not
             # pack into exact rows.
-            raise FormatError('Wrong size for decompressed IDAT chunk.')
+            if row >= self.height:
+                raise FormatError(
+                    "Too many rows in decompressed IDAT chunk: "
+                    "expected %d, unexpected trailing bytes after row %d "
+                    "(input row %d)."
+                    % (self.height, row - 1, row + 1))
+            raise FormatError(
+                "Wrong size for decompressed IDAT chunk: "
+                "incomplete row %d (input row %d): %d of %d bytes."
+                % (row, row + 1, len(a) - 1, rb))
         assert len(a) == 0
+        if row != self.height:
+            raise FormatError(
+                "Not enough rows in decompressed IDAT chunk: "
+                "expected %d, got %d; missing row %d (input row %d)."
+                % (self.height, row, row, row + 1))
 
     def validate_signature(self):
         """
@@ -1836,7 +1857,12 @@ class Reader:
                 yield data
 
         self.preamble(lenient=lenient)
-        raw = decompress(iteridat())
+        if self.interlace:
+            raw = decompress(iteridat())
+        else:
+            # Keep no more than 64 rows of decompressed pixels alive at
+            # once.  The decompressor itself may buffer compressed input.
+            raw = decompress(iteridat(), max_length=63 * (self.row_bytes + 1))
 
         if self.interlace:
             def rows_from_interlace():
@@ -2178,23 +2204,39 @@ class Reader:
         return width, height, convert(), info
 
 
-def decompress(data_blocks):
+def decompress(data_blocks, max_length=None):
     """
     `data_blocks` should be an iterable that
     yields the compressed data (from the ``IDAT`` chunks).
     This yields decompressed byte strings.
+
+    If `max_length` is supplied, it limits the size of each yielded
+    byte string when possible.  This allows a consumer to process rows
+    incrementally without buffering a whole ``IDAT`` chunk.  Remaining
+    output (if any) is yielded in chunks of the same maximum size.
     """
 
-    # Currently, with no max_length parameter to decompress,
-    # this routine will do one yield per IDAT chunk: Not very
-    # incremental.
     d = zlib.decompressobj()
-    # Each IDAT chunk is passed to the decompressor, then any
-    # remaining state is decompressed out.
+    if max_length is None:
+        # Each IDAT chunk is passed to the decompressor, then any
+        # remaining state is decompressed out.
+        for data in data_blocks:
+            yield bytearray(d.decompress(data))
+        yield bytearray(d.flush())
+        return
+
     for data in data_blocks:
-        # :todo: add a max_length argument here to limit output size.
-        yield bytearray(d.decompress(data))
-    yield bytearray(d.flush())
+        while data:
+            remaining = len(data)
+            output = d.decompress(data, max_length)
+            data = d.unconsumed_tail
+            if output:
+                yield bytearray(output)
+            elif not data or len(data) >= remaining:
+                break
+    rest = d.flush()
+    for i in range(0, len(rest), max_length):
+        yield bytearray(rest[i:i + max_length])
 
 
 def check_bitdepth_colortype(bitdepth, colortype):
