@@ -80,6 +80,61 @@ def _difference(minuend, subtrahend):
     return itertools.filterfalse(set(subtrahend).__contains__, minuend)
 
 
+class _NameCache:
+    """
+    Incrementally index the names in a zipfile as entries are appended.
+
+    Zipfile entries are only ever added to ``filelist`` while the archive
+    is open, so only entries past ``consumed`` need to be inspected on
+    each access.  Actual entries and implied directories are tracked
+    separately so their relative order matches ``CompleteDirs.namelist``.
+    """
+
+    def __init__(self):
+        self.consumed = 0
+        self.names = set()
+        self.actual = []
+        self.implied = []
+        self.implied_set = set()
+        self.children = {}
+
+    def _child_lists(self, parent):
+        return self.children.setdefault(parent, ([], []))
+
+    def add(self, name):
+        """
+        Add a newly written name and any directories it implies.
+        """
+        parent = posixpath.dirname(name.rstrip(posixpath.sep))
+        if name in self.names:
+            if name in self.implied_set:
+                self._promote(name, parent)
+            return
+
+        self.names.add(name)
+        self.actual.append(name)
+        self._child_lists(parent)[0].append(name)
+
+        for implied in (p + posixpath.sep for p in _parents(name)):
+            if implied in self.names:
+                continue
+            self.names.add(implied)
+            self.implied.append(implied)
+            self.implied_set.add(implied)
+            implied_parent = posixpath.dirname(implied.rstrip(posixpath.sep))
+            self._child_lists(implied_parent)[1].append(implied)
+
+    def _promote(self, name, parent):
+        """
+        Move a previously implied directory to the actual entries.
+        """
+        self.implied_set.remove(name)
+        self.implied.remove(name)
+        self._child_lists(parent)[1].remove(name)
+        self.actual.append(name)
+        self._child_lists(parent)[0].append(name)
+
+
 class InitializedState:
     """
     Mix-in to save the initialization state for pickling.
@@ -114,12 +169,33 @@ class CompleteDirs(InitializedState, zipfile.ZipFile):
         as_dirs = (p + posixpath.sep for p in parents)
         return _dedupe(_difference(as_dirs, names))
 
+    def _refresh(self):
+        """
+        Update the name cache from any entries appended since the last
+        access and return it.
+        """
+        cache = getattr(self, '_name_cache', None)
+        if cache is None:
+            cache = self._name_cache = _NameCache()
+        entries = self.filelist[cache.consumed :]
+        for entry in entries:
+            cache.add(entry.filename)
+        cache.consumed = len(self.filelist)
+        return cache
+
     def namelist(self):
-        names = super().namelist()
-        return names + list(self._implied_dirs(names))
+        cache = self._refresh()
+        return cache.actual + cache.implied
 
     def _name_set(self):
-        return set(self.namelist())
+        return self._refresh().names
+
+    def _child_names(self, at):
+        """
+        Return the names of the children of ``at`` from the name cache.
+        """
+        lists = self._refresh().children.get(at)
+        return lists[0] + lists[1] if lists else []
 
     def resolve_dir(self, name):
         """
@@ -395,8 +471,8 @@ class Path:
     def iterdir(self):
         if not self.is_dir():
             raise NotADirectoryError("Can't listdir a file")
-        subs = map(self._next, self.root.namelist())
-        return filter(self._is_child, subs)
+        subs = map(self._next, self.root._child_names(self.at.rstrip("/")))
+        return iter(tuple(subs))
 
     def match(self, path_pattern):
         return pathlib.PurePosixPath(self.at).match(path_pattern)

@@ -308,6 +308,35 @@ class TestPath(unittest.TestCase):
         (baz,) = (root / 'bar').iterdir()
         assert baz.read_text(encoding="utf-8") == 'baz'
 
+    def test_iterdir_incremental(self):
+        """
+        Existing Path objects should see entries appended to an open
+        zipfile, but an iteration already in progress should not.
+        """
+        data = io.BytesIO()
+        zf = self.enterContext(zipfile.ZipFile(data, 'w'))
+        for index in range(200):
+            zf.writestr(f'unrelated{index}.txt', b'')
+        root = zipfile.Path(zf)
+        before = list(root.iterdir())
+
+        contents = root.iterdir()
+        next(contents)
+        zf.writestr('new/', b'')
+        zf.writestr('new/leaf.txt', b'')
+        assert [path.at for path in contents] == [path.at for path in before[1:]]
+
+        new = root / 'new'
+        assert [path.at for path in new.iterdir()] == ['new/leaf.txt']
+        entries = [path.at for path in root.iterdir()]
+        assert entries.count('new/') == 1
+        assert 'new/leaf.txt' not in entries
+
+        zf.close()
+        data.seek(0)
+        reopened = self.enterContext(zipfile.ZipFile(data))
+        assert [path.at for path in zipfile.Path(reopened).iterdir()] == entries
+
     HUGE_ZIPFILE_NUM_ENTRIES = 2**13
 
     def huge_zipfile(self):

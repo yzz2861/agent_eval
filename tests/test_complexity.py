@@ -4,6 +4,7 @@ import math
 import re
 import string
 import unittest
+from unittest import mock
 
 from jaraco.functools import compose
 from more_itertools import consume
@@ -28,6 +29,39 @@ class TestComplexity(unittest.TestCase):
             min_n=1,
         )
         assert best <= big_o.complexities.Linear
+
+    def test_iterdir_incremental_append(self):
+        """
+        Appending to an open zipfile should only inspect new entries.
+        """
+        zf = self.enterContext(zipfile.ZipFile(io.BytesIO(), mode='w'))
+        for index in range(2000):
+            zf.writestr(f'{index}.txt', b'')
+        zf.filename = 'append.zip'
+        root = zipfile.Path(zf)
+        list(root.iterdir())
+
+        checked = []
+        refresh = zipfile._path.CompleteDirs._refresh
+
+        def counting(self):
+            cache = getattr(self, '_name_cache', None)
+            start = cache.consumed if cache else 0
+            result = refresh(self)
+            checked.append(len(self.filelist) - start)
+            return result
+
+        with mock.patch.object(zipfile._path.CompleteDirs, '_refresh', counting):
+            for index in range(20):
+                zf.writestr(f'dir{index}/', b'')
+                new_dir = root / f'dir{index}'
+                zf.writestr(f'dir{index}/leaf.txt', b'')
+                assert [path.at for path in new_dir.iterdir()] == [
+                    f'dir{index}/leaf.txt'
+                ]
+                assert any(path.at == f'dir{index}/' for path in root.iterdir())
+
+        assert sum(checked) <= 240
 
     def make_zip_path(self, depth=1, width=1):
         """
