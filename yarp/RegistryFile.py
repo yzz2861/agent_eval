@@ -1323,11 +1323,14 @@ class PrimaryFile(object):
 
 		self.new_log_file = NewLogFile(log_file_object)
 
-		if self.last_sequence_number is not None and self.last_sequence_number >= self.new_log_file.baseblock.get_primary_sequence_number():
+		if self.last_sequence_number is not None and self.new_log_file.baseblock.get_primary_sequence_number() != c_uint32(self.last_sequence_number + 1).value:
+			# A log file must continue the sequence of log entries already applied (sequence numbers can overflow).
 			raise RecoveryException('This log file cannot be applied')
 
-		if self.baseblock.is_baseblock_valid and self.new_log_file.baseblock.get_primary_sequence_number() < self.baseblock.get_secondary_sequence_number():
-			raise NotEligibleException('This log file cannot be applied')
+		if self.baseblock.is_baseblock_valid:
+			sequence_delta = c_uint32(self.new_log_file.baseblock.get_primary_sequence_number() - self.baseblock.get_secondary_sequence_number()).value
+			if sequence_delta > 0x7FFFFFFF: # The log file is behind the primary file (sequence numbers can overflow).
+				raise NotEligibleException('This log file cannot be applied')
 
 		self.baseblock.effective_root_cell_offset = self.new_log_file.baseblock.effective_root_cell_offset
 		self.baseblock.effective_version = self.new_log_file.baseblock.effective_version
