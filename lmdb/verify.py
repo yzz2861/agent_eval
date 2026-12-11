@@ -75,6 +75,13 @@ NUM_METAS = 2
 CURSOR_STACK = 32
 SIZEOF_MDB_DB = 48
 P_INVALID = (1 << 64) - 1
+MIN_PAGESIZE = 256
+MAX_PAGESIZE = 0x10000
+
+# A meta page is PAGEHDRSZ + 136 bytes.  256 bytes is enough to read either
+# supported page header and the complete MDB_meta, while keeping the metadata
+# probe tiny compared with a data-page walk.
+_META_PROBE_BYTES = 256
 
 # Page flags.
 P_BRANCH = 0x01
@@ -231,6 +238,317 @@ class _SubTree:
         self.dup_cmp = dup_cmp
 
 
+# --- Metadata-copy reporting ----------------------------------------------
+#
+# A crash can leave one of the two alternating meta pages unusable while the
+# other still names a complete committed snapshot.  That is different from a
+# file whose metadata is merely corrupt: the survivor can be verified and its
+# roots/page range/transaction reported, but the missing copy must remain
+# visible in the report.  These small records keep the two concerns (readable
+# copy vs. trustworthy commit) separate.
+
+class _MetaCopy:
+    __slots__ = ('index', 'offset', 'hdrsz', 'status', 'readable',
+                 'trustworthy', 'meta', 'detail', 'declared_psize')
+
+    def __init__(self, index, offset, hdrsz=None, status='absent',
+                 readable=False, trustworthy=False, meta=None, detail='',
+                 declared_psize=None):
+        self.index = index
+        self.offset = offset
+        self.hdrsz = hdrsz
+        self.status = status
+        self.readable = readable
+        self.trustworthy = trustworthy
+        self.meta = meta
+        self.detail = detail
+        self.declared_psize = declared_psize
+
+    @property
+    def txnid(self):
+        return None if self.meta is None else self.meta.txnid
+
+    @property
+    def txn_id(self):
+        return self.txnid
+
+    @property
+    def page_size(self):
+        return None if self.meta is None else self.meta.psize
+
+    @property
+    def main_root(self):
+        return None if self.meta is None else self.meta.main.root
+
+    @property
+    def free_root(self):
+        return None if self.meta is None else self.meta.free.root
+
+    def label(self):
+        return 'meta page %d' % self.index
+
+    def describe(self):
+        """One human-readable status line for this copy."""
+        if self.trustworthy:
+            m = self.meta
+            return ('%s: readable, trustworthy (txnid %d, psize %d, '
+                    'roots main=%d free=%d, pages %d..%d)'
+                    % (self.label(), m.txnid, m.psize, m.main.root,
+                       m.free.root, NUM_METAS, m.last_pg))
+        if self.readable:
+            extra = ''
+            if self.meta is not None:
+                extra = ' (txnid %d)' % self.meta.txnid
+            return '%s: readable, not trustworthy: %s%s' % (
+                self.label(), self.detail or self.status, extra)
+        return '%s: unreadable (%s)' % (
+            self.label(), self.detail or self.status)
+
+
+class MetaReport:
+    """Result of locating and reading the two meta copies.
+
+    ``status`` is one of:
+
+      * ``complete``     -- both copies are trustworthy;
+      * ``degraded``     -- exactly one copy is trustworthy (the other is
+                            missing/zero-filled, or invalid);
+      * ``insufficient`` -- neither copy is trustworthy.  No snapshot can be
+                            named, so no content verification is attempted;
+      * ``not_lmdb``     -- the file does not even look like an LMDB file.
+
+    ``selected`` is the surviving/winning copy for ``complete`` and
+    ``degraded``.  ``page_range`` is the inclusive page range belonging to the
+    snapshot, beginning at page 2 and ending at ``mm_last_pg``.  ``read_bytes``
+    counts only the reads used for metadata discovery; a subsequent content
+    walk is accounted for separately.
+    """
+    __slots__ = ('status', 'copies', 'page_size', 'selected_index', 'selected',
+                 'next_pgno', 'page_range', 'read_bytes', 'warnings', 'notes',
+                 'engine', 'hdrsz')
+
+    def __init__(self, status, copies, page_size=None, selected_index=None,
+                 selected=None, next_pgno=None, page_range=None,
+                 read_bytes=0, warnings=None, notes=None, engine=None,
+                 hdrsz=None):
+        self.status = status
+        self.copies = copies
+        self.page_size = page_size
+        self.selected_index = selected_index
+        self.selected = selected
+        self.next_pgno = next_pgno
+        self.page_range = page_range
+        self.read_bytes = read_bytes
+        self.warnings = list(warnings or ())
+        self.notes = list(notes or ())
+        self.engine = engine
+        self.hdrsz = hdrsz
+
+    @property
+    def meta0(self):
+        return self.copies[0]
+
+    @property
+    def meta1(self):
+        return self.copies[1]
+
+    @property
+    def meta0_readable(self):
+        return self.copies[0].readable
+
+    @property
+    def meta1_readable(self):
+        return self.copies[1].readable
+
+    @property
+    def meta0_trustworthy(self):
+        return self.copies[0].trustworthy
+
+    @property
+    def meta1_trustworthy(self):
+        return self.copies[1].trustworthy
+
+    @property
+    def metas(self):
+        return self.copies
+
+    @property
+    def txnid(self):
+        return None if self.selected is None else self.selected.txnid
+
+    @property
+    def txn_id(self):
+        return self.txnid
+
+    @property
+    def transaction_txnid(self):
+        return self.txnid
+
+    @property
+    def roots(self):
+        return (self.main_root, self.free_root)
+
+    @property
+    def pages(self):
+        return self.page_range
+
+    @property
+    def last_pg(self):
+        return None if self.selected is None else self.selected.meta.last_pg
+
+    @property
+    def complete(self):
+        return self.status == 'complete'
+
+    @property
+    def degraded(self):
+        return self.status == 'degraded'
+
+    @property
+    def insufficient(self):
+        return self.status == 'insufficient'
+
+    @property
+    def missing_meta_pages(self):
+        return [c.index for c in self.copies
+                if c.status in ('zero', 'absent', 'truncated')]
+
+    @property
+    def main_root(self):
+        return None if self.selected is None else self.selected.meta.main.root
+
+    @property
+    def free_root(self):
+        return None if self.selected is None else self.selected.meta.free.root
+
+    def summary_lines(self):
+        lines = [c.describe() for c in self.copies]
+        if self.selected is not None:
+            m = self.selected.meta
+            lines.append(
+                'selected meta page %d: txnid %d, psize %d, roots main=%d '
+                'free=%d, page range %d..%d'
+                % (self.selected.index, m.txnid, m.psize, m.main.root,
+                   m.free.root, NUM_METAS, m.last_pg))
+        for text in self.warnings:
+            lines.append('warning: %s' % text)
+        return lines
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return getattr(self, key)
+        raise TypeError('MetaReport indices must be strings, not %r' % (key,))
+
+
+class VerificationResult(list):
+    """List of verification problems, plus the metadata report.
+
+    The list semantics are unchanged (empty means the selected snapshot
+    passed), which keeps existing callers working.  ``report``, ``status``,
+    ``warnings`` and the read counters expose the recovery details.
+    """
+
+    def __init__(self, problems=(), report=None, warnings=None,
+                 meta_error_count=0, meta_read_bytes=0,
+                 content_read_bytes=0):
+        super().__init__(problems)
+        self.report = report
+        self.warnings = list(warnings or ())
+        self.meta_errors = list(self[:meta_error_count])
+        self.content_errors = list(self[meta_error_count:])
+        self.meta_read_bytes = meta_read_bytes
+        self.content_read_bytes = content_read_bytes
+        self.read_bytes = meta_read_bytes + content_read_bytes
+        if report is None:
+            self.status = 'failed'
+        elif report.status == 'insufficient':
+            self.status = 'insufficient'
+        elif self.content_errors:
+            self.status = 'failed'
+        elif self.meta_errors:
+            self.status = 'metadata-error'
+        elif report.status == 'degraded':
+            self.status = 'degraded'
+        else:
+            self.status = 'ok'
+
+    @property
+    def content_verified(self):
+        return bool(self.report is not None and self.report.selected is not None
+                    and not self.content_errors)
+
+    @property
+    def meta_report(self):
+        return self.report
+
+    @property
+    def selected_meta(self):
+        return None if self.report is None else self.report.selected
+
+    @property
+    def page_size(self):
+        return None if self.report is None else self.report.page_size
+
+    @property
+    def txnid(self):
+        return None if self.report is None else self.report.txnid
+
+    @property
+    def page_range(self):
+        return None if self.report is None else self.report.page_range
+
+    @property
+    def txn_id(self):
+        return self.txnid
+
+    @property
+    def meta0(self):
+        return None if self.report is None else self.report.meta0
+
+    @property
+    def meta1(self):
+        return None if self.report is None else self.report.meta1
+
+    @property
+    def main_root(self):
+        return None if self.report is None else self.report.main_root
+
+    @property
+    def free_root(self):
+        return None if self.report is None else self.report.free_root
+
+    @property
+    def last_pg(self):
+        return None if self.report is None else self.report.last_pg
+
+    @property
+    def complete(self):
+        return bool(self.report is not None and self.report.complete)
+
+    @property
+    def degraded(self):
+        return self.status == 'degraded'
+
+    @property
+    def insufficient(self):
+        return self.status == 'insufficient'
+
+    @property
+    def missing_meta_pages(self):
+        return [] if self.report is None else self.report.missing_meta_pages
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return getattr(self, key)
+        return super().__getitem__(key)
+
+
 # --- The verifier --------------------------------------------------------
 
 class _Verifier:
@@ -252,7 +570,13 @@ class _Verifier:
         self.f = f                          # a binary file object (seek/read)
         self.filesize = filesize
         self.errors = []
+        self.warnings = []
         self.free_records = []              # (txnid, idl_bytes) from the freeDB
+        self.read_bytes = 0
+        self.meta_read_bytes = 0
+        self.content_read_bytes = 0
+        self.report = None
+        self._meta_report = None
 
     # -- error handling --
 
@@ -273,7 +597,19 @@ class _Verifier:
 
     def _read_at(self, off, n):
         self.f.seek(off)
-        return self.f.read(n)
+        buf = self.f.read(n)
+        self.read_bytes += len(buf)
+        return buf
+
+    def _read_meta_at(self, off, n):
+        buf = self._read_at(off, n)
+        self.meta_read_bytes += len(buf)
+        return buf
+
+    def _read_content_at(self, off, n):
+        buf = self._read_at(off, n)
+        self.content_read_bytes += len(buf)
+        return buf
 
     def read_page(self, pgno):
         """Return psize bytes for page `pgno`, or None if it lies beyond EOF
@@ -281,7 +617,7 @@ class _Verifier:
         off = pgno * self.psize
         if off + self.psize > self.filesize:
             return None
-        buf = self._read_at(off, self.psize)
+        buf = self._read_content_at(off, self.psize)
         return buf if len(buf) == self.psize else None
 
     def read_extent(self, pgno, npages):
@@ -289,93 +625,247 @@ class _Verifier:
         length = npages * self.psize
         if off + length > self.filesize:
             return None
-        buf = self._read_at(off, length)
+        buf = self._read_content_at(off, length)
         return buf if len(buf) == length else None
 
     # -- engine detection & meta pages --
 
-    def detect_engine(self):
-        head = self._read_at(0, 64)
-        hdrsz = None
-        for off in range(0, 64, 4):
-            if off + 4 <= len(head) and _U32.unpack_from(head, off)[0] == MDB_MAGIC:
-                hdrsz = off
-                break
-        if hdrsz is None:
-            raise VerifyError(
-                'not an LMDB data file (MDB_MAGIC not found in first page), or '
-                'an unsupported 32-bit / foreign-endian file')
-        eng = _ENGINES.get(hdrsz)
-        if eng is None:
-            raise VerifyError(
-                'unsupported LMDB layout: page-header size %d (this verifier '
-                'handles 64-bit 0.9 and 1.0 files only)' % hdrsz)
-        self.hdrsz = hdrsz
-        self.pagebase = eng['pagebase']
-        self.eng = eng
+    @staticmethod
+    def _meta_copy_rank(copy):
+        """Rank a probe candidate for *reporting* only.  Trust always wins,
+        then a page that at least identifies itself as a meta page."""
+        if copy.trustworthy:
+            return 5
+        if copy.meta is not None and (copy.meta.flags & P_META):
+            return 4
+        if copy.readable:
+            return 3
+        if copy.status in ('zero', 'truncated'):
+            return 2
+        return 1
 
-    def _read_meta(self, pgno, psize):
-        """Read page `pgno` as a meta page.  Returns a _Meta, or raises
-        VerifyError if it cannot be parsed as one."""
-        off = pgno * psize
-        want = self.hdrsz + 160
-        if off + self.hdrsz + 136 > self.filesize:
-            raise VerifyError('meta page %d is beyond the end of the file' % pgno)
-        buf = self._read_at(off, want)
-        if len(buf) < self.hdrsz + 136:
-            raise VerifyError('meta page %d is truncated' % pgno)
-        meta = _Meta(buf, 0, self.hdrsz)
+    def _psize_plausible(self, psize, hdrsz):
+        eng = _ENGINES[hdrsz]
+        min_psize = max(MIN_PAGESIZE, hdrsz + 136)
+        return (psize != 0 and not (psize & (psize - 1))
+                and min_psize <= psize <= eng['max_pagesize'])
+
+    def _classify_meta_copy(self, offset, hdrsz, index, expected_psize=None):
+        """Read and classify one meta page without treating a missing/unusable
+        copy as fatal.  The caller decides whether the other copy can carry
+        the verification."""
+        eng = _ENGINES[hdrsz]
+        need = hdrsz + 136
+        if offset < 0 or offset + need > self.filesize:
+            return _MetaCopy(index, offset, hdrsz, status='absent',
+                             detail='page lies beyond the end of the file')
+        buf = self._read_meta_at(
+            offset, min(_META_PROBE_BYTES, self.filesize - offset))
+        if len(buf) < need:
+            return _MetaCopy(index, offset, hdrsz, status='truncated',
+                             detail='page is truncated')
+        if not any(buf[:need]):
+            return _MetaCopy(index, offset, hdrsz, status='zero',
+                             detail='page is zero-filled')
+
+        meta = _Meta(buf, 0, hdrsz)
+        declared = meta.psize
+        status = None
+        detail = ''
         if not (meta.flags & P_META):
-            raise VerifyError('page %d is not marked P_META' % pgno)
-        return meta
+            status = 'bad_flags'
+            detail = 'page is not marked P_META (flags 0x%x)' % meta.flags
+        elif meta.magic != MDB_MAGIC:
+            status = 'bad_magic'
+            detail = 'bad magic 0x%x' % meta.magic
+        elif meta.version != eng['version']:
+            status = 'bad_version'
+            detail = ('data version %d, this layout expects %d'
+                      % (meta.version, eng['version']))
+        elif not self._psize_plausible(declared, hdrsz):
+            status = 'bad_psize'
+            detail = ('implausible page size %d (want a power of two in '
+                      '[%d, %d])'
+                      % (declared, max(MIN_PAGESIZE, hdrsz + 136),
+                         eng['max_pagesize']))
+        elif expected_psize is not None and declared != expected_psize:
+            status = 'psize_mismatch'
+            detail = ('declares page size %d at offset %d (expected %d)'
+                      % (declared, offset, expected_psize))
+        elif meta.pgno != index:
+            status = 'bad_pgno'
+            detail = ('stores mp_pgno %d, not %d' % (meta.pgno, index))
 
-    def load_metas(self):
-        """Validate both meta pages the way mdb_env_read_header does, then
-        select the committed one as mdb_env_pick_meta would."""
-        # Meta 0 is at file offset 0 regardless of page size; its psize field
-        # is authoritative for the file.
-        m0 = self._read_meta(0, 1)
-        psize = m0.psize
-        min_psize = self.hdrsz + 136   # a meta page must not overlap its twin
-        if (psize == 0 or (psize & (psize - 1)) or psize > self.eng['max_pagesize']
-                or psize < 256 or psize < min_psize):
-            raise VerifyError(
-                'meta page 0 has an implausible page size %d (want a power of '
-                'two in [%d, %d])' % (psize, max(256, min_psize),
-                                      self.eng['max_pagesize']))
-        self.psize = psize
+        return _MetaCopy(index, offset, hdrsz, status=status or 'ok',
+                         readable=True, trustworthy=status is None,
+                         meta=meta, detail=detail, declared_psize=declared)
 
-        m1 = self._read_meta(1, psize)
+    def _pick_meta0(self):
+        candidates = (self._classify_meta_copy(0, 16, 0),
+                      self._classify_meta_copy(0, 24, 0))
+        return max(candidates, key=self._meta_copy_rank)
 
-        for idx, m in ((0, m0), (1, m1)):
-            if m.magic != MDB_MAGIC:
-                raise VerifyError('meta page %d has bad magic 0x%x' % (idx, m.magic))
-            if m.version != self.eng['version']:
-                raise VerifyError(
-                    'meta page %d is data version %d, this engine expects %d'
-                    % (idx, m.version, self.eng['version']))
-        if m1.psize != psize:
-            raise VerifyError(
-                'meta pages disagree on page size (%d vs %d)' % (psize, m1.psize))
+    def _candidate_psizes(self):
+        out = []
+        psize = MIN_PAGESIZE
+        while psize <= MAX_PAGESIZE:
+            # Any supported hdrsz must fit, and meta 1 must exist at psize.
+            if psize + 24 + 136 <= self.filesize:
+                out.append(psize)
+            psize <<= 1
+        return out
 
-        # These are structural findings, not fatal-to-parse: record and go on.
-        if m0.pgno != 0:
-            self.err('meta page 0 stores mp_pgno %d, not 0' % m0.pgno)
-        if m1.pgno != 1:
-            self.err('meta page 1 stores mp_pgno %d, not 1' % m1.pgno)
-        # Commit parity: txn N writes slot N&1 stamping mm_txnid=N.  So slot 0
-        # holds an even id, slot 1 an odd one (both 0 in a fresh file), and two
-        # equal nonzero ids are impossible.
-        if m0.txnid and (m0.txnid & 1):
-            self.err('meta page 0 has odd txnid %d (parity violation)' % m0.txnid)
-        if m1.txnid and not (m1.txnid & 1):
-            self.err('meta page 1 has even txnid %d (parity violation)' % m1.txnid)
-        if m0.txnid and m0.txnid == m1.txnid:
-            self.err('meta pages share nonzero txnid %d' % m0.txnid)
+    def _probe_meta1(self, hdrsz_hint=None, psize_hint=None):
+        """Find meta 1 without scanning the data pages.
 
-        # mdb_env_pick_meta: the higher txnid wins (no MDB_PREVSNAPSHOT here).
-        self.meta = m1 if m0.txnid < m1.txnid else m0
-        self.next_pgno = self.meta.last_pg + 1
+        When meta 0 is unavailable there is no page-size anchor, so try the
+        legal power-of-two sizes and accept a candidate only if its own
+        mm_psize and mp_pgno agree with the offset.  That is a handful of
+        small reads, independent of the data-file size.
+        """
+        seen = set()
+        order = []
+        if hdrsz_hint is not None and psize_hint is not None:
+            order.append((psize_hint, hdrsz_hint))
+            seen.add((psize_hint, hdrsz_hint))
+        for psize in self._candidate_psizes():
+            for hdrsz in (16, 24):
+                if (psize, hdrsz) not in seen:
+                    seen.add((psize, hdrsz))
+                    order.append((psize, hdrsz))
+
+        best = None
+        for psize, hdrsz in order:
+            copy = self._classify_meta_copy(psize, hdrsz, 1,
+                                            expected_psize=psize)
+            if copy.trustworthy:
+                return copy
+            # A page at an arbitrary candidate offset can accidentally look
+            # like a meta page.  Treat it as evidence about meta 1 only when
+            # its own page-size field agrees with the offset (or the page is
+            # simply missing/zero-filled and cannot disagree).
+            if (copy.status not in ('zero', 'truncated', 'absent')
+                    and copy.declared_psize != psize):
+                continue
+            if (best is None
+                    or self._meta_copy_rank(copy) > self._meta_copy_rank(best)):
+                best = copy
+        if best is not None:
+            return best
+        return _MetaCopy(1, None, None, status='absent',
+                         detail='no supported page-size candidate fits the file')
+
+    def probe_metas(self):
+        """Locate and classify both meta copies, selecting a snapshot when at
+        least one copy is trustworthy.
+
+        This is the bounded-discovery phase: it reads only the two meta pages
+        (plus the power-of-two probes needed when meta 0 is missing), never
+        walks data pages, and never writes to the file.
+        """
+        if self._meta_report is not None:
+            return self._meta_report
+
+        m0 = self._pick_meta0()
+        if m0.trustworthy:
+            self.hdrsz = m0.hdrsz
+            self.eng = _ENGINES[m0.hdrsz]
+            self.pagebase = self.eng['pagebase']
+            self.psize = m0.meta.psize
+            m1 = self._classify_meta_copy(
+                self.psize, m0.hdrsz, 1, expected_psize=self.psize)
+        elif m0.readable and m0.declared_psize is not None \
+                and self._psize_plausible(m0.declared_psize, m0.hdrsz):
+            # Meta 0 is damaged but its page-size field is usable as a hint.
+            m1 = self._probe_meta1(m0.hdrsz, m0.declared_psize)
+        else:
+            m1 = self._probe_meta1()
+
+        trusted = [c for c in (m0, m1) if c.trustworthy]
+        warnings = []
+        if len(trusted) == 2:
+            status = 'complete'
+            selected = m1 if m0.txnid < m1.txnid else m0
+        elif len(trusted) == 1:
+            status = 'degraded'
+            selected = trusted[0]
+            other = m1 if selected is m0 else m0
+            why = other.detail or other.status
+            warnings.append(
+                '%s is not usable (%s); verification is based on the surviving '
+                '%s at txnid %d' % (other.label(), why, selected.label(),
+                                    selected.txnid))
+        else:
+            selected = None
+            looks_like_lmdb = any(
+                (c.meta is not None and c.meta.magic == MDB_MAGIC)
+                or c.status in ('zero', 'truncated')
+                for c in (m0, m1))
+            status = 'insufficient' if looks_like_lmdb else 'not_lmdb'
+
+        if selected is not None:
+            self.hdrsz = selected.hdrsz
+            self.eng = _ENGINES[selected.hdrsz]
+            self.pagebase = self.eng['pagebase']
+            self.psize = selected.meta.psize
+            self.meta = selected.meta
+            self.next_pgno = self.meta.last_pg + 1
+            page_range = (NUM_METAS, self.meta.last_pg)
+        else:
+            page_range = None
+
+        report = MetaReport(
+            status, (m0, m1), page_size=getattr(self, 'psize', None),
+            selected_index=None if selected is None else selected.index,
+            selected=selected, next_pgno=getattr(self, 'next_pgno', None),
+            page_range=page_range, read_bytes=self.meta_read_bytes,
+            warnings=warnings, engine=getattr(self, 'eng', None),
+            hdrsz=getattr(self, 'hdrsz', None))
+        self._meta_report = report
+        return report
+
+    def _apply_meta_findings(self, report):
+        """Turn the probe report into verify() problems/warnings.
+
+        A zero/absent copy is reported as a warning: the surviving snapshot can
+        still be verified.  A non-zero but structurally invalid copy is an
+        error, because that is corruption, not merely a missing alternating
+        slot.  Both forms remain visible in the report.
+        """
+        for copy in report.copies:
+            if copy.trustworthy:
+                continue
+            if copy.status in ('zero', 'absent', 'truncated'):
+                if report.status != 'degraded' or \
+                        copy is not report.selected:
+                    self.warnings.append(
+                        '%s is unreadable (%s)'
+                        % (copy.label(), copy.detail or copy.status))
+            else:
+                self.err('%s is not trustworthy: %s'
+                         % (copy.label(), copy.detail or copy.status))
+
+        if report.selected is None:
+            return
+
+        # Commit parity only has meaning for copies we could read.
+        for copy in report.copies:
+            if copy.meta is None or not copy.trustworthy:
+                continue
+            m = copy.meta
+            if copy.index == 0 and m.txnid and (m.txnid & 1):
+                self.err('meta page 0 has odd txnid %d (parity violation)'
+                         % m.txnid)
+            if copy.index == 1 and m.txnid and not (m.txnid & 1):
+                self.err('meta page 1 has even txnid %d (parity violation)'
+                         % m.txnid)
+
+        if (len(report.copies) == 2
+                and all(c.trustworthy for c in report.copies)):
+            m0, m1 = report.meta0.meta, report.meta1.meta
+            if m0.txnid and m0.txnid == m1.txnid:
+                self.err('meta pages share nonzero txnid %d' % m0.txnid)
+
         if self.next_pgno < NUM_METAS:
             raise VerifyError('committed meta has mm_last_pg %d < %d'
                               % (self.meta.last_pg, NUM_METAS - 1))
@@ -392,6 +882,26 @@ class _Verifier:
                 'committed meta claims next_pgno %d, far beyond the %d page(s) '
                 'a %d-byte file can hold' % (self.next_pgno, pages_in_file,
                                              self.filesize))
+
+    def detect_engine(self):
+        report = self.probe_metas()
+        if report.engine is None:
+            raise VerifyError(
+                'not an LMDB data file (no supported meta page found), or '
+                'an unsupported 32-bit / foreign-endian file')
+        return report
+
+    def load_metas(self):
+        """Validate both meta pages without making a missing copy fatal, then
+        select the committed one as mdb_env_pick_meta would."""
+        report = self.detect_engine()
+        if report.selected is None:
+            details = '; '.join(c.describe() for c in report.copies)
+            raise VerifyError(
+                'insufficient metadata evidence (no trustworthy meta page): %s'
+                % details)
+        self._apply_meta_findings(report)
+        return report
 
     # -- bitmap helpers --
 
@@ -454,8 +964,26 @@ class _Verifier:
     # -- top-level drive --
 
     def verify(self):
-        self.detect_engine()
-        self.load_metas()
+        report = self.probe_metas()
+        self.report = report
+        if report.status == 'not_lmdb':
+            raise VerifyError(
+                'not an LMDB data file (no supported meta page found), or an '
+                'unsupported 32-bit / foreign-endian file')
+        if report.status == 'insufficient':
+            problems = ['insufficient evidence: no trustworthy metadata copy '
+                        'names a verifiable snapshot']
+            for copy in report.copies:
+                problems.append(copy.describe())
+            problems.extend(report.warnings)
+            return VerificationResult(
+                problems, report, warnings=report.warnings,
+                meta_error_count=len(problems),
+                meta_read_bytes=self.meta_read_bytes,
+                content_read_bytes=0)
+
+        self._apply_meta_findings(report)
+        meta_error_count = len(self.errors)
 
         self.live = bytearray(self.next_pgno)
         self.free = bytearray(self.next_pgno)
@@ -482,7 +1010,11 @@ class _Verifier:
 
         # Global disjoint-and-cover check over [NUM_METAS, next_pgno).
         self._check_cover()
-        return self.errors
+        return VerificationResult(
+            self.errors, report, warnings=self.warnings,
+            meta_error_count=meta_error_count,
+            meta_read_bytes=self.meta_read_bytes,
+            content_read_bytes=self.content_read_bytes)
 
     def _verify_tree(self, name, db, key_cmp, dup_cmp, is_free):
         """Validate one B-tree and cross-check its counters.
@@ -998,16 +1530,57 @@ def resolve_data_path(path, subdir=None):
     return path
 
 
-def verify(path, subdir=None):
+def verify(path, subdir=None, meta_only=False):
     """Fully verify an LMDB data file offline.
 
     `path` is an environment (a directory, or a single data file); see
-    `resolve_data_path`.  Returns a list of human-readable problem strings; an
-    empty list means the file passed every invariant checked.
+    `resolve_data_path`.  Returns a `VerificationResult`, a list of
+    human-readable problem strings with the metadata report attached as
+    ``.report``; an empty list means the selected snapshot passed every
+    invariant checked.  ``.status`` distinguishes a fully verified file
+    (``ok``), a good snapshot verified from only one of the two meta copies
+    (``degraded``), content failure (``failed``), and the no-trustworthy-meta
+    case (``insufficient``).
 
-    Raises `VerifyError` only when verification cannot begin at all."""
+    ``.meta_read_bytes`` and ``.content_read_bytes`` account separately for
+    metadata discovery and the data-page walk.
+
+    Raises `VerifyError` only when verification cannot begin at all (a file
+    that does not look like LMDB, or an unsupported layout).
+
+    With ``meta_only=True`` this performs only the bounded metadata probe and
+    returns a `MetaReport` instead of walking the selected snapshot.
+    """
     data_path = resolve_data_path(path, subdir)
     with open(data_path, 'rb') as f:
         f.seek(0, os.SEEK_END)
         filesize = f.tell()
-        return _Verifier(f, filesize).verify()
+        verifier = _Verifier(f, filesize)
+        if meta_only:
+            return verifier.probe_metas()
+        return verifier.verify()
+
+
+def probe_meta(path, subdir=None):
+    """Read only the two alternating meta copies and report on both.
+
+    This is the bounded-discovery half of `verify`: it never walks data pages
+    and reads at most a few hundred bytes per candidate page size.  On a file
+    with one zero-filled or absent meta page it still reports the surviving
+    copy's txnid, roots, page range and actual page size.  If neither copy is
+    trustworthy, the returned `MetaReport` has ``status == 'insufficient'``
+    and no selected snapshot.  The file is opened read-only and never modified.
+    """
+    data_path = resolve_data_path(path, subdir)
+    with open(data_path, 'rb') as f:
+        f.seek(0, os.SEEK_END)
+        filesize = f.tell()
+        return _Verifier(f, filesize).probe_metas()
+
+
+# Explicit aliases for callers that describe the operation as inspection or as
+# metadata-only verification.
+inspect_meta = probe_meta
+verify_meta = probe_meta
+verify_metas = probe_meta
+verify_report = verify

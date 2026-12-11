@@ -71,9 +71,13 @@ Basic tools for working with LMDB.
         %prog verify -s single.mdb      # single-file environment
 
         Reads the file as raw bytes without opening it through liblmdb, and
-        checks every invariant the engine's write paths assume.  Exits 0 and
-        prints "verify: OK" if the file is sound; otherwise prints each problem
-        and exits 1.  Run this on a file you do not control before trusting it.
+        checks every invariant the engine's write paths assume.  Reports both
+        meta copies separately; if one is missing but the other is sound it
+        verifies that snapshot and shows its txnid/roots/page range.  Exits 0
+        and prints "verify: OK" if the selected snapshot is sound; otherwise
+        prints each problem and exits 1.  Prints "verify: INSUFFICIENT" when
+        neither meta copy is trustworthy.  Run this on a file you do not
+        control before trusting it.
 
     warm: Read environment into page cache sequentially.
 
@@ -173,6 +177,10 @@ def make_parser():
                       help='Maximum open DBs (default: 128)')
     parser.add_option('--out-fd', type='int', default=1,
                       help='"copyfd" command target fd')
+    group = parser.add_option_group('Options for "verify" command')
+    group.add_option('--meta-only', action='store_true', default=False,
+                     help='Read only the two meta copies and report them; '
+                          'do not walk data pages.')
     group = parser.add_option_group('Options for "copy" command')
     group.add_option('--compact', action='store_true', default=False,
                      help='Perform compaction while copying.')
@@ -637,10 +645,15 @@ def cmd_verify(opts, args):
     Usage: %prog verify [-e ENV | <path>] [-s]
 
     Reads the file as raw bytes and checks every invariant the LMDB write
-    paths assume (see lmdb/verify.py).  Prints "verify: OK" and exits 0 if the
-    file is sound; otherwise prints each problem and exits 1.  This is the offline
-    audit for the "verify-then-trust" model: pass a file you do not control
-    through it before opening that file with the engine.
+    paths assume (see lmdb/verify.py).  Reports both alternating meta copies
+    separately.  If one is missing or zero-filled but the other is sound, the
+    surviving snapshot's roots, page range and txnid are reported and its
+    contents are verified; the missing copy remains visible as a warning.
+    Prints "verify: OK" and exits 0 if the selected snapshot is sound;
+    otherwise prints each problem and exits 1.  If neither meta copy is
+    trustworthy it prints "verify: INSUFFICIENT" and does not guess.  This is
+    the offline audit for the "verify-then-trust" model: pass a file you do
+    not control through it before opening that file with the engine.
     """
     from lmdb import verify as _verify
     path = args[0] if args else opts.env
@@ -649,18 +662,51 @@ def cmd_verify(opts, args):
     subdir = None
     if opts.use_single_file:
         subdir = False
+    if getattr(opts, 'meta_only', False):
+        try:
+            report = _verify.probe_meta(path, subdir=subdir)
+        except OSError as e:
+            die('verify: %s', e)
+        for line in report.summary_lines():
+            sys.stdout.write('%s\n' % (line,))
+        if report.status in ('insufficient', 'not_lmdb'):
+            sys.stdout.write(
+                'verify: INSUFFICIENT (no trustworthy metadata copy; the file '
+                'was not modified)\n')
+            raise SystemExit(1)
+        sys.stdout.write(
+            'verify: meta OK (%s; selected txnid %d)\n'
+            % (report.status, report.txnid))
+        return
     try:
-        errors = _verify.verify(path, subdir=subdir)
+        result = _verify.verify(path, subdir=subdir)
     except _verify.VerifyError as e:
         die('verify: %s', e)
     except OSError as e:
         die('verify: %s', e)
-    if errors:
-        for line in errors:
+
+    report = result.report
+    if report is not None:
+        for line in report.summary_lines():
+            sys.stdout.write('%s\n' % (line,))
+
+    if result.status == 'insufficient':
+        sys.stdout.write(
+            'verify: INSUFFICIENT (no trustworthy metadata copy; the file was '
+            'not modified)\n')
+        raise SystemExit(1)
+
+    if result:
+        for line in result:
             sys.stdout.write('%s\n' % (line,))
         die('verify: FAILED (%d problem%s)',
-            len(errors), '' if len(errors) == 1 else 's')
-    sys.stdout.write('verify: OK\n')
+            len(result), '' if len(result) == 1 else 's')
+    if result.status == 'degraded':
+        sys.stdout.write(
+            'verify: OK (degraded: one metadata copy is missing; verified '
+            'txnid %d)\n' % (report.txnid,))
+    else:
+        sys.stdout.write('verify: OK\n')
 
 
 def _get_term_width(default=(80, 25)):

@@ -43,6 +43,25 @@ The one caveat carried forward: `verify` assumes the host's native byte order
 and a 64-bit build (8-byte `pgno`/`txnid`/size fields), and reports anything
 else as unsupported rather than mis-parsing it.
 
+### Meta-copy recovery
+
+The two meta pages are now probed independently instead of treating either
+one as fatal.  `probe_metas()` classifies each copy as trustworthy, missing,
+zero-filled, truncated, or structurally invalid.  When exactly one is
+trustworthy, `verify` continues against that snapshot and reports its txnid,
+main/free roots, actual page size and page range, while retaining the missing
+copy as a warning.  When neither is trustworthy it returns an `insufficient`
+result and performs no content walk; when the file does not look like LMDB at
+all it still raises `VerifyError`.  A non-zero but malformed copy is reported
+as a metadata error rather than being silently ignored.
+
+The discovery phase is bounded: meta 0 is read once; if it is unavailable,
+meta 1 is located by probing the legal power-of-two page sizes and requiring
+the candidate's own `mm_psize`/`mp_pgno` to match the offset.  This reads a
+few KiB regardless of data-file size (the 9 MiB/2,048-key regression test
+asserts <= 256 KiB).  Content-page reads happen only after a snapshot is
+selected and are accounted for separately.
+
 ## Decision: reframe the threat model
 
 No per-transaction check is 100% forge-proof short of revalidating the entire

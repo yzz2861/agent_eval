@@ -35,6 +35,7 @@ for the engine" claim the tool rests on.
 """
 
 import os
+import shutil
 import struct
 import unittest
 
@@ -525,6 +526,150 @@ class VerifyPositiveTest(LmdbTest):
                 self.assertIsNone(t.get(b'n000000'))
         finally:
             env.close()
+
+
+class VerifyMetaRecoveryTest(LmdbTest):
+    """The two alternating meta pages are reported independently.  A crash can
+    zero one whole page while the other still names a complete commit; the
+    verifier must verify that commit and keep the missing copy visible."""
+
+    def _snapshot(self, n=2000, value_size=25):
+        path = temp_dir()
+
+        def fn(e):
+            with e.begin(write=True) as t:
+                for i in range(n):
+                    t.put(b'k%06d' % i, b'v' * value_size)
+            with e.begin(write=True) as t:
+                for i in range(0, n, 2):
+                    t.put(b'k%06d' % i, b'w' * (value_size + 4))
+        _build(path, fn)
+        return path
+
+    def _zero_pages(self, source, pages):
+        data = os.path.join(source, 'data.mdb')
+        with open(data, 'rb') as f:
+            raw = bytearray(f.read())
+        lay = _Layout(raw)
+        for pg in pages:
+            start = pg * lay.psize
+            raw[start:start + lay.psize] = b'\x00' * lay.psize
+        path = temp_dir()
+        with open(os.path.join(path, 'data.mdb'), 'wb') as f:
+            f.write(raw)
+        return path, lay, raw
+
+    def test_clean_report_names_both_copies(self):
+        path = self._snapshot(n=40)
+        report = V.probe_meta(path)
+        self.assertEqual(report.status, 'complete')
+        self.assertTrue(report.meta0.trustworthy)
+        self.assertTrue(report.meta1.trustworthy)
+        self.assertIn(report.selected_index, (0, 1))
+        self.assertGreater(report.page_size, 0)
+        self.assertEqual(report.page_range[0], 2)
+
+    def test_each_single_zero_filled_meta_is_verified_from_survivor(self):
+        source = self._snapshot()
+        data = os.path.join(source, 'data.mdb')
+        with open(data, 'rb') as f:
+            original = bytearray(f.read())
+        lay = _Layout(original)
+
+        def txnid(pg):
+            return lay.u64(lay.meta_off(pg) + 24 + 2 * 48 + 8)
+
+        for missing in (0, 1):
+            path, _, _ = self._zero_pages(source, [missing])
+            data_path = os.path.join(path, 'data.mdb')
+            with open(data_path, 'rb') as f:
+                before = f.read()
+
+            report = V.probe_meta(path)
+            survivor = 1 - missing
+            self.assertEqual(report.status, 'degraded')
+            self.assertEqual(report.selected_index, survivor)
+            self.assertTrue(report.selected.trustworthy)
+            self.assertEqual(report.page_size, lay.psize)
+            self.assertEqual(report.txnid, txnid(survivor))
+            self.assertEqual(report.page_range[0], 2)
+            self.assertEqual(report.page_range[1],
+                             report.selected.meta.last_pg)
+            self.assertFalse(report.copies[missing].trustworthy)
+
+            result = V.verify(path)
+            self.assertEqual(result.status, 'degraded')
+            self.assertEqual(result, [])
+            self.assertTrue(result.content_verified)
+            self.assertTrue(any('meta page %d' % missing in w
+                                for w in result.warnings))
+            with open(data_path, 'rb') as f:
+                self.assertEqual(f.read(), before, 'verify modified the file')
+
+    def test_both_metas_unreadable_is_insufficient(self):
+        source = self._snapshot(n=40)
+        path, _, _ = self._zero_pages(source, [0, 1])
+        data_path = os.path.join(path, 'data.mdb')
+        with open(data_path, 'rb') as f:
+            before = f.read()
+        report = V.probe_meta(path)
+        self.assertEqual(report.status, 'insufficient')
+        self.assertIsNone(report.selected)
+        self.assertIsNone(report.page_size)
+        result = V.verify(path)
+        self.assertEqual(result.status, 'insufficient')
+        self.assertFalse(result.content_verified)
+        self.assertTrue(result)
+        with open(data_path, 'rb') as f:
+            self.assertEqual(f.read(), before, 'verify modified the file')
+
+    def test_meta_discovery_stays_under_256_kib(self):
+        path = temp_dir()
+
+        def fn(e):
+            with e.begin(write=True) as t:
+                for i in range(2048):
+                    t.put(b'k%06d' % i, b'v%06d-' % i + b'x' * 4600)
+        _build(path, fn)
+        path, _, _ = self._zero_pages(path, [0])
+        data = os.path.join(path, 'data.mdb')
+        self.assertGreater(os.path.getsize(data), 8 * 1024 * 1024)
+
+        counter = _CountingFile(data)
+        try:
+            v = V._Verifier(counter, os.path.getsize(data))
+            report = v.probe_metas()
+            self.assertEqual(report.status, 'degraded')
+            self.assertLessEqual(v.meta_read_bytes, 256 * 1024)
+
+            result = v.verify()
+            self.assertTrue(result.content_verified)
+            self.assertGreater(v.content_read_bytes, 0)
+            self.assertLessEqual(v.meta_read_bytes, 256 * 1024)
+            self.assertEqual(v.read_bytes,
+                             v.meta_read_bytes + v.content_read_bytes)
+        finally:
+            counter.close()
+
+
+class _CountingFile:
+    def __init__(self, path):
+        self.f = open(path, 'rb')
+        self.bytes_read = 0
+
+    def seek(self, *args):
+        return self.f.seek(*args)
+
+    def tell(self):
+        return self.f.tell()
+
+    def read(self, n=-1):
+        buf = self.f.read(n)
+        self.bytes_read += len(buf)
+        return buf
+
+    def close(self):
+        self.f.close()
 
 
 # ============================ negative tests ================================

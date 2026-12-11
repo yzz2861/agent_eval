@@ -1241,6 +1241,28 @@ list of problem strings (empty if the file is sound) and raises
 ``verify.VerifyError`` if the file cannot be verified at all, for example
 because it is not an LMDB file or is a 32-bit or foreign-endian file.
 
+The two alternating meta pages are reported separately.  A power-loss copy can
+have one whole meta page zero-filled (or missing) while the other still names a
+complete commit; ``verify`` then verifies the surviving snapshot and prints the
+selected page, transaction id, main/free roots, actual page size and inclusive
+page range (page 2 through ``mm_last_pg``).  The unusable copy remains visible
+as a warning, and the result's ``status`` is ``degraded`` rather than silently
+pretending both copies were present.  If neither copy is trustworthy, the tool
+prints ``verify: INSUFFICIENT`` and reports no transaction; it does not guess
+and never modifies the file.  The result object exposes the same information
+programmatically through ``result.report`` (``result.report.meta0``,
+``result.report.meta1``, ``result.report.selected``, ``result.report.txnid``,
+``result.report.page_range``).
+
+``from lmdb import verify; verify.probe_meta(path)`` performs only that
+metadata phase and returns a ``MetaReport``.  Its ``read_bytes`` counter covers
+exactly the reads used to locate both copies and the real page size; for a
+roughly 9 MiB, 2,048-key sample with one meta page zero-filled this stays well
+under 256 KiB, independent of the number of data pages.  A subsequent full
+``verify`` walks the selected transaction's contents, and its reads are
+accounted separately as ``result.content_read_bytes``.  The same split is
+available from the command line as ``python -mlmdb verify --meta-only ...``.
+
 Once a file passes ``verify``, you may treat it as trusted, subject to these
 operational caveats:
 
