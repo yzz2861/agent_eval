@@ -49,16 +49,24 @@ class LSMTree:
         self.manifest.sweep_orphans()
         self._open_sstables: dict[str, SSTable] = {}
         self.memtable = SkipList()
-        self._recover()
+        self._wal: Optional[WriteAheadLog] = None
+        try:
+            self._recover()
+        except BaseException:
+            self.close()
+            raise
 
     # -- startup recovery ------------------------------------------------
 
     def _recover(self) -> None:
+        wal_path = self.directory / self.manifest.current_wal
+        # Streaming recovery also repairs a torn EOF tail before this handle
+        # starts appending. Otherwise new records would be written after the
+        # unrepaired partial frame and become invisible on the next restart.
+        WriteAheadLog.recover(wal_path, apply=self.memtable.put)
+
         for name in self.manifest.sstables:
             self._open_sstables[name] = SSTable(self.directory / name)
-        wal_path = self.directory / self.manifest.current_wal
-        for key, value in WriteAheadLog.replay(wal_path):
-            self.memtable.put(key, value)
         self._wal = WriteAheadLog(wal_path)
 
     # -- writes ------------------------------------------------------------
@@ -207,9 +215,12 @@ class LSMTree:
     # -- lifecycle -------------------------------------------------------
 
     def close(self) -> None:
-        self._wal.close()
+        if self._wal is not None:
+            self._wal.close()
+            self._wal = None
         for table in self._open_sstables.values():
             table.close()
+        self._open_sstables.clear()
 
     def __enter__(self) -> "LSMTree":
         return self

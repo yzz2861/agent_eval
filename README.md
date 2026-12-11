@@ -2,7 +2,7 @@
 
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Zero dependencies](https://img.shields.io/badge/core%20dependencies-zero-brightgreen)
-![Tests](https://img.shields.io/badge/tests-100%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-106%20passed-brightgreen)
 ![Fuzz campaign](https://img.shields.io/badge/fuzz%20campaign-2%2C000%20trials%2C%200%20violations-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -12,14 +12,14 @@ LevelDB, RocksDB, and Cassandra. The engine itself has **zero third-party
 dependencies** -- only the Python 3.10+ standard library (`heapq`,
 `struct`, `zlib`, `hashlib`, `json`) -- and every core data structure
 (skip list, bloom filter, SSTable format, write-ahead log) is implemented
-from scratch rather than imported. It's validated by 100 tests and a
+from scratch rather than imported. It's validated by 106 tests and a
 2,000-trial randomized fuzz campaign against a reference-dict model,
 covering ordinary reads/writes, crash recovery, and compaction together
 rather than each in isolation.
 
 ```bash
 pip install -r requirements.txt
-pytest -q                                        # 100 tests, ~1s
+pytest -q                                        # 106 tests, ~1s
 python3 scripts/crash_demo.py                     # SIGKILLs a real writer process mid-stream, recovers cleanly
 python3 scripts/fuzz_campaign.py --trials 2000     # the larger verification campaign
 python3 scripts/benchmark.py                       # write latency + read-amplification numbers
@@ -123,8 +123,8 @@ same rule everywhere they touch disk:
    just compacted away).
 
 If the process dies at any point, the on-disk manifest still describes
-the last known-good state, and startup replays whichever WAL segment it
-names to rebuild the memtable exactly as it was. `scripts/crash_demo.py`
+the last known-good state, and startup replays the current WAL segment it
+names to rebuild the memtable in commit order. `scripts/crash_demo.py`
 demonstrates this against a *real* crash, not a simulated one: it spawns
 a separate process that writes keys sequentially and prints each index
 right after it durably commits, `SIGKILL`s that process mid-stream with
@@ -141,10 +141,33 @@ Confirmed: nothing beyond the recovered prefix exists. No corruption, no data lo
 (The count lands a little past 500 because the kill signal takes a few
 writes to actually arrive -- exactly what you'd expect, and the point is
 that it's still a clean, gap-free prefix.) `tests/test_crash_recovery.py`
-additionally covers a torn WAL write directly: truncating the log file
-mid-record and confirming the complete record before it survives while
-the incomplete one is silently and safely dropped, via the checksum
-described below.
+
+WAL recovery explicitly separates a torn append from real corruption:
+
+- **Torn EOF tail:** if the file ends inside a length-prefixed record,
+  every complete checksum-valid record before that frame is confirmed
+  state. Startup replays those records in order, truncates the partial
+  suffix at the valid boundary, and fsyncs the file before opening it for
+  new appends. This keeps post-recovery puts, overwrites, and deletes
+  contiguous with the recovered prefix, so they survive another `SIGKILL`;
+  repeating recovery after an interrupted repair performs the same
+  idempotent truncation and reaches the same visible state.
+- **Complete-record corruption:** if a fully framed record has a bad
+  CRC or invalid payload, opening raises
+  `lsm.wal.WalCorruptionError` with the record offset. The original WAL is
+  not truncated, renamed, or deleted; this remains explicit when the bad
+  record is in the middle and complete valid records follow it.
+
+The WAL scanner reads one frame at a time instead of calling `read()` on
+the whole segment. The regression suite writes 256 successive 64 KiB values
+for one key (about 16 MiB of log), leaves a torn tail, and asserts that the
+`tracemalloc` peak from opening the database through the point read stays
+below 2 MiB.
+
+`tests/test_crash_recovery.py` directly covers torn-tail repair, writes
+and deletes after repair followed by another real `SIGKILL`, preservation
+of a corrupted middle record, and that memory bound; `tests/test_wal.py`
+covers the streaming low-level reader and the two recovery damage modes.
 
 ## Compaction and tombstone garbage collection
 
@@ -215,17 +238,17 @@ reproducible, architecturally-explained curve, not noise.
 
 ```
 pytest -q
-# 100 passed in ~1s
+# 106 passed in ~3s in the local verification environment
 ```
 
 | File | Covers |
 | --- | --- |
 | `test_bloom.py` | False-positive rate, no false negatives, serialization |
 | `test_skiplist.py` | Ordering, overwrites, tombstones, matches a dict under randomized ops |
-| `test_wal.py` | Append/replay round trip, truncated-tail and corrupted-checksum tolerance |
+| `test_wal.py` | Append/replay round trip, streaming replay, torn-tail repair, strict middle-corruption detection |
 | `test_sstable.py` | Multi-block sparse index, bloom pruning, tombstone reads |
 | `test_engine.py` | put/get/delete, flush, scan with bounds, memtable-shadows-SSTable ordering |
-| `test_crash_recovery.py` | Unflushed and flushed data surviving a restart, orphaned-file sweep, torn WAL writes |
+| `test_crash_recovery.py` | Unflushed and flushed data surviving a restart, orphaned-file sweep, torn-tail repair, repeated SIGKILL continuity, corruption preservation, 16 MiB memory bound |
 | `test_compaction.py` | Automatic triggering, overlapping-key correctness, tombstone GC, survives a restart |
 | `test_fuzz.py` | 50 randomized trials (put/delete/get/flush/compact/restart) vs. a dict reference model |
 
@@ -257,7 +280,7 @@ lsm/                   the engine (zero third-party dependencies)
   manifest.py                crash-safe pointer to current on-disk state
   compaction.py              k-way merge + tombstone GC
   engine.py                  LSMTree: put/get/delete/scan/flush/compact
-tests/                  100 tests (unit + engine + crash recovery + compaction + fuzz)
+tests/                  106 tests (unit + engine + crash recovery + compaction + fuzz)
 scripts/
   benchmark.py               write latency + read-amplification measurements
   fuzz_campaign.py           the 2,000-trial verification campaign above
