@@ -19,7 +19,171 @@ import zipfile
 from ._functools import none_as, save_method_args
 from .glob import Translator
 
-__all__ = ['Path']
+__all__ = ['Path', 'PathInfo']
+
+
+class Source(str):
+    """The provenance of an entry, with a few readable synonyms."""
+
+    _aliases = {
+        'explicit': frozenset({
+            'explicit',
+            'stored',
+            'archive',
+            'entry',
+            'record',
+            'actual',
+            'real',
+            'direct',
+            'zip',
+        }),
+        'implied': frozenset({
+            'implied',
+            'implicit',
+            'derived',
+            'synthetic',
+            'synthesized',
+            'virtual',
+            'inferred',
+            'computed',
+        }),
+    }
+    _cache = {}
+
+    def __new__(cls, value):
+        canonical = 'implied' if value in cls._aliases['implied'] else 'explicit'
+        try:
+            return cls._cache[canonical]
+        except KeyError:
+            self = super().__new__(cls, canonical)
+            cls._cache[canonical] = self
+            return self
+
+    def __eq__(self, other):
+        if isinstance(other, str) and other in self._aliases[str(self)]:
+            return True
+        return super().__eq__(other)
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __hash__(self):
+        return super().__hash__()
+
+    def __call__(self):
+        return self
+
+    @property
+    def value(self):
+        return str(self)
+
+    @property
+    def name(self):
+        return str(self).upper()
+
+
+EXPLICIT = Source('explicit')
+IMPLIED = Source('implied')
+
+
+class PathInfo(zipfile.ZipInfo):
+    """
+    Metadata for an entry in an archive, including its provenance.
+
+    ``source`` is ``'explicit'`` when the archive contains a record for
+    the entry and ``'implied'`` when the entry only exists because a
+    child entry names it as a parent.  Implied directories deliberately
+    do not report the default date and attributes used by ``ZipInfo`` as
+    though they were stored in the archive.
+    """
+
+    __slots__ = ('source',)
+
+    def __init__(
+        self,
+        filename='NoName',
+        date_time=(1980, 1, 1, 0, 0, 0),
+        *,
+        source='explicit',
+    ):
+        super().__init__(filename, date_time)
+        self.source = Source(source)
+
+    @classmethod
+    def from_info(cls, info, source='explicit'):
+        """Copy an existing ZipInfo, retaining all stored fields."""
+        result = cls.__new__(cls)
+        for name in zipfile.ZipInfo.__slots__:
+            try:
+                value = getattr(info, name)
+            except AttributeError:
+                continue
+            setattr(result, name, value)
+        result.source = Source(source)
+        return result
+
+    @classmethod
+    def implied(cls, filename):
+        """Construct metadata for a directory implied by its children."""
+        result = cls(filename, source='implied')
+        result.date_time = None
+        result.external_attr = None
+        result.extra = b''
+        result.CRC = 0
+        try:
+            result._raw_time = None
+        except AttributeError:  # pragma: no cover
+            pass
+        return result
+
+    @property
+    def provenance(self):
+        return self.source
+
+    metadata_source = provenance
+    attr_source = provenance
+    origin = provenance
+
+    @property
+    def is_explicit(self):
+        return self.source is EXPLICIT
+
+    @property
+    def is_implied(self):
+        return self.source is IMPLIED
+
+    is_stored = is_explicit
+    is_derived = is_implied
+    stored = is_explicit
+    derived = is_implied
+    explicit = is_explicit
+
+    @property
+    def info(self):
+        return self
+
+    @property
+    def metadata(self):
+        return self
+
+    zipinfo = metadata
+    entry_info = metadata
+
+    @property
+    def attributes(self):
+        return self.external_attr
+
+    attrs = attributes
+
+    @property
+    def extra_time(self):
+        return None if self.is_implied else self.extra
+
+    def __call__(self):
+        return self
+
+    def __repr__(self):
+        return f'{type(self).__name__}({self.filename!r}, source={str(self.source)!r})'
 
 
 def _parents(path):
@@ -133,14 +297,15 @@ class CompleteDirs(InitializedState, zipfile.ZipFile):
 
     def getinfo(self, name):
         """
-        Supplement getinfo for implied dirs.
+        Supplement getinfo for implied dirs and report entry provenance.
         """
         try:
-            return super().getinfo(name)
+            info = super().getinfo(name)
         except KeyError:
             if not name.endswith('/') or name not in self._name_set():
                 raise
-            return zipfile.ZipInfo(filename=name)
+            return PathInfo.implied(name)
+        return PathInfo.from_info(info, source='explicit')
 
     @classmethod
     def make(cls, source):
@@ -164,7 +329,9 @@ class CompleteDirs(InitializedState, zipfile.ZipFile):
         Given a writable zip file zf, inject directory entries for
         any directories implied by the presence of children.
         """
-        for name in cls._implied_dirs(zf.namelist()):
+        # Use the archive's own names.  ``zf`` may already be a
+        # CompleteDirs instance, whose namelist includes implied dirs.
+        for name in cls._implied_dirs(zipfile.ZipFile.namelist(zf)):
             zf.writestr(name, b"")
         return zf
 
@@ -392,6 +559,109 @@ class Path:
     def exists(self):
         return self.at in self.root._name_set()
 
+    @property
+    def info(self):
+        """
+        The metadata for this path, or None for the archive root.
+
+        For directories implied by child entries, the returned
+        :class:`PathInfo` has ``source == 'implied'`` and reports no
+        stored date or external attributes.
+        """
+        if not self.at:
+            return None
+        name = self.root.resolve_dir(self.at)
+        try:
+            return self.root.getinfo(name)
+        except KeyError:
+            return None
+
+    @property
+    def metadata(self):
+        """Alias for :attr:`info`."""
+        return self.info
+
+    @property
+    def source(self):
+        """The provenance of this entry, or None if it doesn't exist."""
+        info = self.info
+        return info.source if info is not None else None
+
+    provenance = source
+    origin = source
+    entry_source = source
+    info_source = source
+    metadata_source = source
+    attr_source = source
+
+    @property
+    def zipinfo(self):
+        return self.info
+
+    @property
+    def entry_info(self):
+        return self.info
+
+    entry = entry_info
+
+    @property
+    def attributes(self):
+        info = self.info
+        return info.external_attr if info is not None else None
+
+    attrs = attributes
+
+    @property
+    def extra_time(self):
+        return None if self.is_implied else self.extra
+
+    def getinfo(self):
+        return self.info
+
+    @property
+    def stored(self):
+        return self.is_explicit
+
+    @property
+    def derived(self):
+        return self.is_implied
+
+    @property
+    def is_explicit(self):
+        return self.source == 'explicit'
+
+    @property
+    def is_implied(self):
+        return self.source == 'implied'
+
+    explicit = is_explicit
+    implied = is_implied
+
+    @property
+    def date_time(self):
+        """The stored date and time, or None when it was not stored."""
+        info = self.info
+        return info.date_time if info is not None else None
+
+    @property
+    def external_attr(self):
+        """The stored external attributes, or None when not stored."""
+        info = self.info
+        return info.external_attr if info is not None else None
+
+    @property
+    def extra(self):
+        """The stored extra field, or None when it was not stored."""
+        info = self.info
+        return info.extra if info is not None else None
+
+    def stat(self, *, follow_symlinks=True):
+        """Return this entry's metadata (including its provenance)."""
+        info = self.info
+        if info is None:
+            raise FileNotFoundError(self)
+        return info
+
     def iterdir(self):
         if not self.is_dir():
             raise NotADirectoryError("Can't listdir a file")
@@ -406,6 +676,8 @@ class Path:
         Return whether this path is a symlink.
         """
         info = self.root.getinfo(self.at)
+        if info.external_attr is None:
+            return False
         mode = info.external_attr >> 16
         return stat.S_ISLNK(mode)
 
