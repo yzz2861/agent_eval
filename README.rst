@@ -119,6 +119,29 @@ Note: Writes are serialized, having multiple tables does not improve performance
 In case you're wondering, the unnamed table comes from the previous examples,
 where we did not specify a table name.
 
+Conditional updates
+-------------------
+
+Read a value together with its version, then write back only if that version is
+still current. The boolean result distinguishes a confirmed update from a
+rejected, stale read:
+
+.. code-block:: python
+
+    >>> from sqlitedict import SqliteDict
+    >>> db = SqliteDict("example.sqlite", autocommit=True)
+    >>> db["balance"] = 80
+    >>> balance, version = db.get_with_version("balance")
+    >>> db.conditional_setitem("balance", balance - 30, version)
+    True
+    >>> db.conditional_setitem("balance", balance - 30, version)
+    False
+
+Deleting a key retains a tombstone version. Recreating the same key therefore
+has a new version and cannot be mistaken for the previous lifecycle. Use
+version zero with ``conditional_setitem`` only when the key has never existed.
+The regular ``db[key] = value`` interface remains an unconditional overwrite.
+
 Serialization
 -------------
 

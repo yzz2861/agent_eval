@@ -3,6 +3,7 @@ import json
 import unittest
 import tempfile
 import os
+import sqlite3
 from unittest.mock import patch
 
 # local
@@ -352,3 +353,139 @@ class SqliteDictKeySerializationTest(unittest.TestCase):
         assert self.db['test'] == -42
         self.db[(0, 1, 2)] = 17
         assert self.db[(0, 1, 2)] == 17
+
+
+class SqliteDictConditionalWriteTest(unittest.TestCase):
+    def setUp(self):
+        self.fname = 'file:sqlitedict-conditional-%d?mode=memory&cache=shared' % id(self)
+
+    def tearDown(self):
+        if os.path.exists(self.fname):
+            os.unlink(self.fname)
+
+    def test_conditional_update_uses_read_version(self):
+        with SqliteDict(filename=self.fname, autocommit=True) as first, \
+                SqliteDict(filename=self.fname, autocommit=True) as second:
+            first['balance'] = 80
+            for index in range(1536):
+                first['unrelated-%d' % index] = index
+
+            first_balance, first_version = first.get_with_version('balance')
+            second_balance, second_version = second.get_with_version('balance')
+            self.assertEqual((first_balance, first_version), (80, 1))
+            self.assertEqual((second_balance, second_version), (80, 1))
+
+            first_confirmed = first.conditional_setitem('balance', 95, first_version)
+            second_confirmed = second.conditional_setitem('balance', 50, second_version)
+            self.assertTrue(first_confirmed)
+            self.assertFalse(second_confirmed)
+            self.assertFalse(second.compare_and_set('balance', 51, second_version))
+
+            self.assertEqual(first.get_with_version('balance'), (95, 2))
+            self.assertEqual(second['balance'], 95)
+            self.assertEqual(second.get_with_version('balance'), (95, 2))
+            self.assertEqual(second['unrelated-0'], 0)
+            self.assertEqual(second['unrelated-1535'], 1535)
+
+            with SqliteDict(filename=self.fname, autocommit=True) as same_db:
+                self.assertEqual(same_db.get_with_version('balance'), (95, 2))
+                self.assertEqual(len(same_db), 1537)
+
+    def test_delete_and_recreate_same_key_are_distinct_lifecycles(self):
+        with SqliteDict(filename=self.fname, autocommit=True) as db:
+            db['record'] = 'first'
+            self.assertEqual(db.get_with_version('record'), ('first', 1))
+
+            del db['record']
+            self.assertNotIn('record', db)
+            self.assertEqual(db.get_version('record'), 2)
+            self.assertEqual(db.get_version('never-created'), 0)
+            self.assertFalse(db.conditional_setitem('record', 'zero-version', 0))
+            self.assertTrue(db.conditional_setitem('record', 'second', 2))
+            self.assertEqual(db.get_with_version('record'), ('second', 3))
+            with SqliteDict(filename=self.fname, autocommit=True) as reopened:
+                self.assertEqual(reopened.get_with_version('record'), ('second', 3))
+                self.assertFalse(reopened.conditional_setitem('record', 'stale', 2))
+
+    def test_versions_are_visible_to_fresh_handle(self):
+        with SqliteDict(filename=self.fname, autocommit=True) as db:
+            db['balance'] = 80
+            self.assertTrue(db.conditional_setitem('balance', 95, 1))
+            with SqliteDict(filename=self.fname, autocommit=True) as reopened:
+                self.assertEqual(reopened.get_with_version('balance'), (95, 2))
+
+    def test_legacy_table_migrates_to_versioned_tombstones(self):
+        uri = 'file:sqlitedict-legacy-%d?mode=memory&cache=shared' % id(self)
+        with sqlite3.connect(uri, uri=True) as raw:
+            raw.execute("CREATE TABLE 'unnamed' (key TEXT PRIMARY KEY, value BLOB)")
+            raw.execute(
+                "INSERT INTO 'unnamed' VALUES (?, ?)",
+                ('record', sqlitedict.encode('old'))
+            )
+            raw.commit()
+
+        with SqliteDict(filename=uri, autocommit=True) as db:
+            self.assertEqual(db['record'], 'old')
+            self.assertEqual(db.get_with_version('record'), ('old', 1))
+            self.assertEqual(db.get_version('missing'), 0)
+            del db['record']
+            self.assertEqual(db.get_version('record'), 2)
+
+    def test_legacy_readonly_table_rejects_versioned_access(self):
+        uri = 'file:sqlitedict-legacy-readonly-%d?mode=memory&cache=shared' % id(self)
+        with sqlite3.connect(uri, uri=True) as raw:
+            raw.execute("CREATE TABLE 'unnamed' (key TEXT PRIMARY KEY, value BLOB)")
+            raw.commit()
+            with self.assertRaises(RuntimeError):
+                SqliteDict(filename=uri, flag='r')
+
+    def test_conditional_statements_use_primary_key_lookup(self):
+        with SqliteDict(filename=self.fname, autocommit=True) as db:
+            db['target'] = 'value'
+            encoded_key = db.encode_key('target')
+            statements = [
+                (
+                    'INSERT INTO "unnamed" (key, value, version, deleted) '
+                    'SELECT ?, ?, 1, 0 WHERE NOT EXISTS '
+                    '(SELECT 1 FROM "unnamed" WHERE key = ?)',
+                    (encoded_key, db.encode('value'), encoded_key),
+                ),
+                (
+                    'UPDATE "unnamed" SET value = ?, version = version + 1, deleted = 0 '
+                    'WHERE key = ? AND version = ?',
+                    (db.encode('value'), encoded_key, 1),
+                ),
+            ]
+
+            for statement, arguments in statements:
+                plan = list(db.conn.select('EXPLAIN QUERY PLAN ' + statement, arguments))
+                details = ' '.join(row[-1] for row in plan)
+                self.assertIn('SEARCH', details)
+                self.assertNotIn('SCAN unnamed', details)
+
+    def test_unconditional_dict_operations_keep_override_semantics(self):
+        with SqliteDict(filename=self.fname, autocommit=True) as db:
+            db['a'] = 1
+            db['a'] = 2
+            db.update([('b', 3), ('a', 4)], c=5)
+
+            self.assertEqual(db.get_with_version('a'), (4, 3))
+            self.assertEqual(len(db), 3)
+            self.assertEqual(set(db), {'a', 'b', 'c'})
+
+            del db['a']
+            self.assertNotIn('a', db)
+            db['a'] = 6
+            self.assertEqual(db.get_with_version('a'), (6, 5))
+
+            db.clear()
+            self.assertEqual(len(db), 0)
+            self.assertEqual(db.get_version('a'), 0)
+
+    def test_conditional_write_validates_expected_version(self):
+        with SqliteDict(filename=self.fname, autocommit=True) as db:
+            for invalid_version in (False, '1', 1.0):
+                with self.assertRaises(TypeError):
+                    db.conditional_setitem('a', 1, invalid_version)
+            with self.assertRaises(ValueError):
+                db.conditional_setitem('a', 1, -1)

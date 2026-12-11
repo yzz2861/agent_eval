@@ -33,6 +33,7 @@ import tempfile
 import threading
 import logging
 import traceback
+import numbers
 from base64 import b64decode, b64encode
 import weakref
 
@@ -74,6 +75,7 @@ logger = logging.getLogger(__name__)
 #
 # _REQUEST_CLOSE: request that the SQL connection be closed
 # _REQUEST_COMMIT: request that any changes be committed to the DB
+# _REQUEST_ROWCOUNT: execute a write and return its number of changed rows
 #
 # Responses are either SQL records (e.g. results of a SELECT) or the magic
 # _RESPONSE_NO_MORE command, which indicates nothing else will ever be written
@@ -81,6 +83,7 @@ logger = logging.getLogger(__name__)
 #
 _REQUEST_CLOSE = '--close--'
 _REQUEST_COMMIT = '--commit--'
+_REQUEST_ROWCOUNT = '--rowcount--'
 _RESPONSE_NO_MORE = '--no more--'
 
 #
@@ -224,12 +227,45 @@ class SqliteDict(DictClass):
             if self.tablename not in SqliteDict.get_tablenames(self.filename):
                 msg = 'Refusing to create a new table "%s" in read-only DB mode' % tablename
                 raise RuntimeError(msg)
+            self._supports_versions = self._table_supports_versions()
+            if not self._supports_versions:
+                raise RuntimeError('Version information is unavailable for this table')
         else:
-            MAKE_TABLE = 'CREATE TABLE IF NOT EXISTS "%s" (key TEXT PRIMARY KEY, value BLOB)' % self.tablename
+            MAKE_TABLE = (
+                'CREATE TABLE IF NOT EXISTS "%s" '
+                '(key TEXT PRIMARY KEY, value, version INTEGER NOT NULL DEFAULT 1, '
+                'deleted INTEGER NOT NULL DEFAULT 0)'
+            ) % self.tablename
             self.conn.execute(MAKE_TABLE)
             self.conn.commit()
+            self._migrate_table()
+            self._supports_versions = True
         if flag == 'w':
             self.clear()
+
+    def _table_supports_versions(self):
+        table_info = 'PRAGMA table_info("%s")' % self.tablename
+        columns = set(column[1] for column in self.conn.select(table_info))
+        return 'version' in columns and 'deleted' in columns
+
+    def _migrate_table(self):
+        if self._table_supports_versions():
+            return
+
+        table_info = 'PRAGMA table_info("%s")' % self.tablename
+        columns = set(column[1] for column in self.conn.select(table_info))
+        if 'version' not in columns:
+            self.conn.execute(
+                'ALTER TABLE "%s" ADD COLUMN version INTEGER NOT NULL DEFAULT 1' % self.tablename
+            )
+        if 'deleted' not in columns:
+            self.conn.execute(
+                'ALTER TABLE "%s" ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0' % self.tablename
+            )
+        self.conn.commit()
+
+    def _alive_predicate(self):
+        return ' AND deleted = 0' if self._supports_versions else ''
 
     def _new_conn(self):
         return SqliteMultithread(
@@ -259,29 +295,39 @@ class SqliteDict(DictClass):
         # We could keep the total count of rows ourselves, by means of triggers,
         # but that seems too complicated and would slow down normal operation
         # (insert/delete etc).
-        GET_LEN = 'SELECT COUNT(*) FROM "%s"' % self.tablename
+        GET_LEN = 'SELECT COUNT(*) FROM "%s" WHERE 1 = 1%s' % (
+            self.tablename, self._alive_predicate()
+        )
         rows = self.conn.select_one(GET_LEN)[0]
         return rows if rows is not None else 0
 
     def __bool__(self):
         # No elements is False, otherwise True
-        GET_MAX = 'SELECT MAX(ROWID) FROM "%s"' % self.tablename
+        GET_MAX = 'SELECT MAX(ROWID) FROM "%s" WHERE 1 = 1%s' % (
+            self.tablename, self._alive_predicate()
+        )
         m = self.conn.select_one(GET_MAX)[0]
         # Explicit better than implicit and bla bla
         return True if m is not None else False
 
     def iterkeys(self):
-        GET_KEYS = 'SELECT key FROM "%s" ORDER BY rowid' % self.tablename
+        GET_KEYS = 'SELECT key FROM "%s" WHERE 1 = 1%s ORDER BY rowid' % (
+            self.tablename, self._alive_predicate()
+        )
         for key in self.conn.select(GET_KEYS):
             yield self.decode_key(key[0])
 
     def itervalues(self):
-        GET_VALUES = 'SELECT value FROM "%s" ORDER BY rowid' % self.tablename
+        GET_VALUES = 'SELECT value FROM "%s" WHERE 1 = 1%s ORDER BY rowid' % (
+            self.tablename, self._alive_predicate()
+        )
         for value in self.conn.select(GET_VALUES):
             yield self.decode(value[0])
 
     def iteritems(self):
-        GET_ITEMS = 'SELECT key, value FROM "%s" ORDER BY rowid' % self.tablename
+        GET_ITEMS = 'SELECT key, value FROM "%s" WHERE 1 = 1%s ORDER BY rowid' % (
+            self.tablename, self._alive_predicate()
+        )
         for key, value in self.conn.select(GET_ITEMS):
             yield self.decode_key(key), self.decode(value)
 
@@ -295,33 +341,119 @@ class SqliteDict(DictClass):
         return self.iteritems()
 
     def __contains__(self, key):
-        HAS_ITEM = 'SELECT 1 FROM "%s" WHERE key = ?' % self.tablename
+        HAS_ITEM = 'SELECT 1 FROM "%s" WHERE key = ?%s' % (
+            self.tablename, self._alive_predicate()
+        )
         return self.conn.select_one(HAS_ITEM, (self.encode_key(key),)) is not None
 
     def __getitem__(self, key):
-        GET_ITEM = 'SELECT value FROM "%s" WHERE key = ?' % self.tablename
+        GET_ITEM = 'SELECT value FROM "%s" WHERE key = ?%s' % (
+            self.tablename, self._alive_predicate()
+        )
         item = self.conn.select_one(GET_ITEM, (self.encode_key(key),))
         if item is None:
             raise KeyError(key)
         return self.decode(item[0])
 
+    def get_version(self, key):
+        """Return the lifecycle version of a key, including deleted tombstones."""
+        if not self._supports_versions:
+            raise RuntimeError('Version information is unavailable for this table')
+
+        GET_VERSION = 'SELECT version FROM "%s" WHERE key = ?' % self.tablename
+        item = self.conn.select_one(GET_VERSION, (self.encode_key(key),))
+        if item is None:
+            return 0
+        return item[0]
+
+    def get_with_version(self, key):
+        """Return ``(value, version)`` for a live key."""
+        GET_ITEM = 'SELECT value, version FROM "%s" WHERE key = ?%s' % (
+            self.tablename, self._alive_predicate()
+        )
+        item = self.conn.select_one(GET_ITEM, (self.encode_key(key),))
+        if item is None:
+            raise KeyError(key)
+        return self.decode(item[0]), item[1]
+
     def __setitem__(self, key, value):
         if self.flag == 'r':
             raise RuntimeError('Refusing to write to read-only SqliteDict')
 
-        ADD_ITEM = 'REPLACE INTO "%s" (key, value) VALUES (?,?)' % self.tablename
-        self.conn.execute(ADD_ITEM, (self.encode_key(key), self.encode(value)))
+        ADD_ITEM = (
+            'INSERT OR REPLACE INTO "%s" (key, value, version, deleted) '
+            'VALUES (?, ?, COALESCE((SELECT version FROM "%s" WHERE key = ?), 0) + 1, 0)'
+        ) % (self.tablename, self.tablename)
+        encoded_key = self.encode_key(key)
+        self.conn.execute(ADD_ITEM, (encoded_key, self.encode(value), encoded_key))
         if self.autocommit:
             self.commit()
+
+    def conditional_setitem(self, key, value, expected_version):
+        """
+        Write only when ``expected_version`` matches the current key version.
+
+        Use version zero to create a key with no stored lifecycle. A deleted
+        key keeps its tombstone version, so recreating it requires that version
+        and cannot be confused with a never-created key. Returns whether the
+        write was confirmed.
+        """
+        if self.flag == 'r':
+            raise RuntimeError('Refusing to write to read-only SqliteDict')
+        if isinstance(expected_version, bool) or not isinstance(
+            expected_version, numbers.Integral
+        ):
+            raise TypeError('expected_version must be an integer')
+        if expected_version < 0:
+            raise ValueError('expected_version must be non-negative')
+
+        encoded_key = self.encode_key(key)
+        encoded_value = self.encode(value)
+        if expected_version == 0:
+            CONDITIONAL_INSERT = (
+                'INSERT INTO "%s" (key, value, version, deleted) '
+                'SELECT ?, ?, 1, 0 WHERE NOT EXISTS '
+                '(SELECT 1 FROM "%s" WHERE key = ?)'
+            ) % (self.tablename, self.tablename)
+            arguments = (encoded_key, encoded_value, encoded_key)
+        else:
+            CONDITIONAL_UPDATE = (
+                'UPDATE "%s" SET value = ?, version = version + 1, deleted = 0 '
+                'WHERE key = ? AND version = ?'
+            ) % self.tablename
+            arguments = (encoded_value, encoded_key, expected_version)
+
+        confirmed = self.conn.execute_for_rowcount(
+            CONDITIONAL_INSERT if expected_version == 0 else CONDITIONAL_UPDATE,
+            arguments
+        ) == 1
+        if self.autocommit:
+            self.commit()
+        return confirmed
+
+    def compare_and_set(self, key, value, expected_version):
+        """Conditionally write ``key`` and return whether it was confirmed."""
+        return self.conditional_setitem(key, value, expected_version)
 
     def __delitem__(self, key):
         if self.flag == 'r':
             raise RuntimeError('Refusing to delete from read-only SqliteDict')
 
-        if key not in self:
+        if not self._supports_versions:
+            if key not in self:
+                raise KeyError(key)
+            DEL_ITEM = 'DELETE FROM "%s" WHERE key = ?' % self.tablename
+            self.conn.execute(DEL_ITEM, (self.encode_key(key),))
+            if self.autocommit:
+                self.commit()
+            return
+
+        DEL_ITEM = (
+            'UPDATE "%s" SET value = NULL, deleted = 1, version = version + 1 '
+            'WHERE key = ? AND deleted = 0'
+        ) % self.tablename
+        if self.conn.execute_for_rowcount(DEL_ITEM, (self.encode_key(key),)) != 1:
             raise KeyError(key)
-        DEL_ITEM = 'DELETE FROM "%s" WHERE key = ?' % self.tablename
-        self.conn.execute(DEL_ITEM, (self.encode_key(key),))
         if self.autocommit:
             self.commit()
 
@@ -335,7 +467,11 @@ class SqliteDict(DictClass):
             pass
         items = [(self.encode_key(k), self.encode(v)) for k, v in items]
 
-        UPDATE_ITEMS = 'REPLACE INTO "%s" (key, value) VALUES (?, ?)' % self.tablename
+        UPDATE_ITEMS = (
+            'INSERT OR REPLACE INTO "%s" (key, value, version, deleted) '
+            'VALUES (?, ?, COALESCE((SELECT version FROM "%s" WHERE key = ?), 0) + 1, 0)'
+        ) % (self.tablename, self.tablename)
+        items = [(encoded_key, value, encoded_key) for encoded_key, value in items]
         self.conn.executemany(UPDATE_ITEMS, items)
         if kwds:
             self.update(kwds)
@@ -358,10 +494,10 @@ class SqliteDict(DictClass):
     @staticmethod
     def get_tablenames(filename):
         """get the names of the tables in an sqlite db as a list"""
-        if not os.path.isfile(filename):
+        if not filename.startswith('file:') and not os.path.isfile(filename):
             raise IOError('file %s does not exist' % (filename))
         GET_TABLENAMES = 'SELECT name FROM sqlite_master WHERE type="table"'
-        with sqlite3.connect(filename) as conn:
+        with sqlite3.connect(filename, uri=filename.startswith('file:')) as conn:
             cursor = conn.execute(GET_TABLENAMES)
             res = cursor.fetchall()
 
@@ -469,9 +605,15 @@ class SqliteMultithread(threading.Thread):
         """
         try:
             if self.autocommit:
-                conn = sqlite3.connect(self.filename, isolation_level=None, check_same_thread=False)
+                conn = sqlite3.connect(
+                    self.filename, isolation_level=None, check_same_thread=False,
+                    uri=self.filename.startswith('file:'),
+                )
             else:
-                conn = sqlite3.connect(self.filename, check_same_thread=False)
+                conn = sqlite3.connect(
+                    self.filename, check_same_thread=False,
+                    uri=self.filename.startswith('file:'),
+                )
         except Exception:
             self.log.exception("Failed to initialize connection for filename: %s" % self.filename)
             self.exception = sys.exc_info()
@@ -516,6 +658,24 @@ class SqliteMultithread(threading.Thread):
             elif req == _REQUEST_COMMIT:
                 conn.commit()
                 _put(res_ref, _RESPONSE_NO_MORE)
+            elif req == _REQUEST_ROWCOUNT:
+                try:
+                    cursor.execute(*arg)
+                    _put(res_ref, (cursor.rowcount,))
+                    _put(res_ref, _RESPONSE_NO_MORE)
+                except Exception:
+                    with self._lock:
+                        self.exception = (e_type, e_value, e_tb) = sys.exc_info()
+                    inner_stack = traceback.extract_stack()
+                    self.log.error('Inner exception:')
+                    for item in traceback.format_list(inner_stack):
+                        self.log.error(item)
+                    self.log.error('')
+                    for item in traceback.format_exception_only(e_type, e_value):
+                        self.log.error(item)
+                    _put(res_ref, _RESPONSE_NO_MORE)
+                if self.autocommit:
+                    conn.commit()
             else:
                 try:
                     cursor.execute(req, arg)
@@ -638,6 +798,18 @@ class SqliteMultithread(threading.Thread):
         for item in items:
             self.execute(req, item)
         self.check_raise_error()
+
+    def execute_for_rowcount(self, req, arg=None):
+        """Execute one write statement and return its atomic row count."""
+        res = Queue()
+        self.execute(_REQUEST_ROWCOUNT, (req, arg or tuple()), res)
+        rowcount = None
+        while True:
+            record = res.get()
+            self.check_raise_error()
+            if record == _RESPONSE_NO_MORE:
+                return rowcount
+            rowcount = record[0]
 
     def select(self, req, arg=None):
         """
