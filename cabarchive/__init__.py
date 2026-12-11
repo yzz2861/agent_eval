@@ -7,4 +7,11 @@
 
 from cabarchive.file import CabFile
 from cabarchive.archive import CabArchive
-from cabarchive.errors import CorruptionError, NotSupportedError
+from cabarchive.errors import (
+    CabEntryError,
+    CabNameError,
+    CorruptionError,
+    InvalidFilenameError,
+    NameDecodeError,
+    NotSupportedError,
+)

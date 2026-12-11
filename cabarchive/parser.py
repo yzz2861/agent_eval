@@ -7,11 +7,12 @@
 #
 # pylint: disable=protected-access,too-few-public-methods
 
-from typing import List, Optional, TYPE_CHECKING
+from typing import List, Optional, Tuple, TYPE_CHECKING
 import struct
 import zlib
 import ntpath
 
+from cabarchive.errors import CabEntryError, CorruptionError, NotSupportedError
 from cabarchive.file import CabFile
 from cabarchive.utils import (
     FMT_CFHEADER,
@@ -21,7 +22,6 @@ from cabarchive.utils import (
     FMT_CFDATA,
     _checksum_compute,
 )
-from cabarchive.errors import CorruptionError, NotSupportedError
 
 if TYPE_CHECKING:
     from cabarchive.archive import CabArchive
@@ -32,20 +32,62 @@ COMPRESSION_TYPE_MSZIP = 0x0001
 COMPRESSION_TYPE_QUANTUM = 0x0002
 COMPRESSION_TYPE_LZX = 0x0003
 
+DEFAULT_LEGACY_ENCODING = "cp1252"
+
+
+class _Folder:
+    """Location and decompression state for one CFFOLDER."""
+
+    __slots__ = ("data_offset", "ndatab", "compression", "blocks", "size")
+
+    def __init__(self, data_offset: int, ndatab: int, compression: int) -> None:
+        self.data_offset = data_offset
+        self.ndatab = ndatab
+        self.compression = compression
+        self.blocks: Optional[List[Tuple[int, int, int, int]]] = None
+        self.size: int = 0
+
 
 class CabArchiveParser:
-    def __init__(self, cfarchive: "CabArchive", flattern: bool = False):
+    def __init__(
+        self,
+        cfarchive: "CabArchive",
+        flattern: bool = False,
+        encoding: Optional[str] = None,
+    ):
+        if isinstance(flattern, str) and encoding is None:
+            encoding = flattern
+            flattern = False
         self.cfarchive: "CabArchive" = cfarchive
         self.flattern: bool = flattern
-        self._folder_data: List[bytes] = []
+        self.encoding: str = encoding or DEFAULT_LEGACY_ENCODING
+        self._folders: List[_Folder] = []
         self._buf: bytes = b""
         self._header_reserved: bytes = b""
-        self._zdict: Optional[bytes] = None
         self._rsvd_block: int = 0
         self._ndatabsz: int = 0
 
+    def _decode_filename(
+        self, index: int, raw: bytes, declared_unicode: bool, offset: Optional[int] = None
+    ) -> Tuple[Optional[str], Optional[str], str, Optional[str]]:
+        """Decode a directory name without ever failing the whole archive."""
+        if declared_unicode:
+            encoding = "utf-8"
+            source = "unicode"
+        else:
+            encoding = self.encoding
+            source = "legacy"
+        try:
+            return raw.decode(encoding), encoding, source, None
+        except (LookupError, UnicodeDecodeError) as e:
+            message = f"cannot decode filename as {encoding}: {e}"
+            error = CabEntryError(index, raw, message, encoding, offset=offset)
+            self.cfarchive._add_error(error)
+            return None, None, "corrupt", str(error)
+
     def parse_cffile(self, offset: int) -> int:
         """Parse a CFFILE entry"""
+        entry_offset = offset
         try:
             (usize, uoffset, index, date, time, fattr) = struct.unpack_from(
                 FMT_CFFILE, self._buf, offset
@@ -53,39 +95,55 @@ class CabArchiveParser:
         except struct.error as e:
             raise CorruptionError from e
 
-        # parse filename
+        # parse filename, keeping the exact bytes stored in the directory
         offset += struct.calcsize(FMT_CFFILE)
-        filename = ""
-        for i in range(0, 255):
-            if self._buf[offset + i] == 0x0:
-                filename = self._buf[offset : offset + i].decode()
-                break
+        filename_blob = bytes(memoryview(self._buf)[offset : offset + 255])
+        end = filename_blob.find(b"\x00")
+        if end < 0:
+            raw_filename = filename_blob
+            i = 255
+        else:
+            raw_filename = filename_blob[:end]
+            i = end
 
-        # add file
         f = CabFile()
         f._date_decode(date)
         f._time_decode(time)
         f._attr_decode(fattr)
-        try:
-            f.buf = bytes(self._folder_data[index][uoffset : uoffset + usize])
-        except IndexError as e:
-            raise CorruptionError(f"Failed to get buf for {filename}") from e
-        if len(f) != usize:
-            raise CorruptionError(
-                "Corruption inside archive, %s is size %i but "
-                "expected size %i" % (filename, len(f), usize)
-            )
-        if self.flattern:
-            filename = ntpath.basename(filename)
-        self.cfarchive[filename] = f
+        entry_index = len(self.cfarchive.entries)
+        filename, name_encoding, name_source, name_error = self._decode_filename(
+            entry_index, raw_filename, f.is_name_utf8, offset=entry_offset
+        )
+        f._set_parsed_name(
+            filename,
+            raw_filename,
+            name_encoding,
+            name_source,
+            name_error,
+        )
+        if name_source == "corrupt":
+            f._name_exception = self.cfarchive.entry_errors.get(entry_index)
+
+        f._size = usize
+        f._folder_index = index
+        f._offset = uoffset
+        f._loader = self.read_entry
+
+        if self.flattern and filename:
+            basename = ntpath.basename(filename)
+            if basename != filename:
+                f._filename = basename
+                f._raw_filename = None
+                f._filename_dirty = True
+        self.cfarchive._add_entry(f)
 
         # return offset to next entry
-        return 16 + i + 1
+        return struct.calcsize(FMT_CFFILE) + i + 1
 
     def parse_cffolder(self, offset: int) -> None:
-        """Parse a CFFOLDER entry"""
+        """Parse a CFFOLDER entry, deferring CFDATA decompression."""
         try:
-            (offset, ndatab, compression) = struct.unpack_from(
+            (data_offset, ndatab, compression) = struct.unpack_from(
                 FMT_CFFOLDER, self._buf, offset
             )
             compression &= COMPRESSION_MASK_TYPE
@@ -93,7 +151,7 @@ class CabArchiveParser:
             raise CorruptionError from e
 
         # no data blocks?
-        if ndatab == 0:
+        if ndatab == 0 and not self._ndatabsz:
             raise CorruptionError("No CFDATA blocks")
 
         # no compression is supported
@@ -104,77 +162,191 @@ class CabArchiveParser:
                 raise NotSupportedError("LZX compression not supported")
             raise NotSupportedError(f"Compression type 0x{compression:x} not supported")
 
-        # parse CDATA, collect chunks then join once
-        chunks: list[bytes] = []
+        self._folders.append(_Folder(data_offset, ndatab, compression))
+
+    def _scan_blocks(self, folder: _Folder) -> List[Tuple[int, int, int, int]]:
+        """Read CFDATA headers without allocating decompressed folder data."""
+        if folder.blocks is not None:
+            return folder.blocks
+
+        blocks: List[Tuple[int, int, int, int]] = []
+        offset = folder.data_offset
+        hdr_sz = struct.calcsize(FMT_CFDATA) + self._rsvd_block
         if self._ndatabsz:
             while offset < self._ndatabsz:
-                advance, buf = self.parse_cfdata(offset, compression)
-                chunks.append(buf)
-                offset += advance
-        else:
-            for _ in range(ndatab):
-                advance, buf = self.parse_cfdata(offset, compression)
-                chunks.append(buf)
-                offset += advance
-        self._folder_data.append(b"".join(chunks))
-
-    def parse_cfdata(self, offset: int, compression: int) -> tuple[int, bytes]:
-        """Parse a CFDATA entry. Returns both offset and decompressed data."""
-        try:
-            (checksum, blob_comp, blob_uncomp) = struct.unpack_from(
-                FMT_CFDATA, self._buf, offset
-            )
-        except struct.error as e:
-            raise CorruptionError from e
-        if compression == COMPRESSION_TYPE_NONE and blob_comp != blob_uncomp:
-            raise CorruptionError("Mismatched data %i != %i" % (blob_comp, blob_uncomp))
-        hdr_sz = struct.calcsize(FMT_CFDATA) + self._rsvd_block
-        buf_cfdata = memoryview(self._buf)[
-            offset + hdr_sz : offset + hdr_sz + blob_comp
-        ]
-
-        # verify checksum
-        if checksum != 0:
-            checksum_actual = _checksum_compute(buf_cfdata)
-            hdr = struct.pack("<HH", blob_comp, blob_uncomp)
-            checksum_actual = _checksum_compute(hdr, checksum_actual)
-            if checksum_actual != checksum:
-                raise CorruptionError(
-                    "Invalid checksum at {:x}, expected {:x}, got {:x}".format(
-                        offset, checksum, checksum_actual
+                checksum, blob_comp, blob_uncomp = self._unpack_cfdata(offset)
+                data_offset = offset + hdr_sz
+                self._check_block_bounds(data_offset, blob_comp, offset)
+                if folder.compression == COMPRESSION_TYPE_NONE and (
+                    blob_comp != blob_uncomp
+                ):
+                    raise CorruptionError(
+                        "Mismatched data %i != %i" % (blob_comp, blob_uncomp)
                     )
-                )
+                blocks.append((data_offset, blob_comp, blob_uncomp, checksum))
+                offset = data_offset + blob_comp
+        else:
+            for _ in range(folder.ndatab):
+                checksum, blob_comp, blob_uncomp = self._unpack_cfdata(offset)
+                data_offset = offset + hdr_sz
+                self._check_block_bounds(data_offset, blob_comp, offset)
+                if folder.compression == COMPRESSION_TYPE_NONE and (
+                    blob_comp != blob_uncomp
+                ):
+                    raise CorruptionError(
+                        "Mismatched data %i != %i" % (blob_comp, blob_uncomp)
+                    )
+                blocks.append((data_offset, blob_comp, blob_uncomp, checksum))
+                offset = data_offset + blob_comp
 
-        # decompress Zlib data after removing *another* header...
-        if compression == COMPRESSION_TYPE_MSZIP:
-            if buf_cfdata[:2] != b"CK":
-                raise CorruptionError(
-                    f"Compression header invalid {buf_cfdata[:2].tobytes().decode()}"
+        if not blocks and not self._ndatabsz:
+            raise CorruptionError("No CFDATA blocks")
+        folder.blocks = blocks
+        folder.size = sum(block[2] for block in blocks)
+        return blocks
+
+    def _unpack_cfdata(self, offset: int) -> Tuple[int, int, int]:
+        try:
+            return struct.unpack_from(FMT_CFDATA, self._buf, offset)
+        except struct.error as e:
+            raise CorruptionError("Truncated CFDATA header") from e
+
+    def _check_block_bounds(self, data_offset: int, blob_comp: int, offset: int) -> None:
+        if data_offset + blob_comp > len(self._buf):
+            raise CorruptionError(
+                "CFDATA at 0x%x runs past end of archive" % offset
+            )
+
+    def _verify_block(
+        self, checksum: int, blob_comp: int, blob_uncomp: int, payload: memoryview
+    ) -> None:
+        if checksum == 0:
+            return
+        checksum_actual = _checksum_compute(payload)
+        hdr = struct.pack("<HH", blob_comp, blob_uncomp)
+        checksum_actual = _checksum_compute(hdr, checksum_actual)
+        if checksum_actual != checksum:
+            raise CorruptionError(
+                "Invalid checksum at block data, expected {:x}, got {:x}".format(
+                    checksum, checksum_actual
                 )
-            if self._zdict is None:
-                raise CorruptionError("failed to set up decompressor")
-            decompress = zlib.decompressobj(-zlib.MAX_WBITS, zdict=self._zdict)
+            )
+
+    def _entry_label(self, cffile: CabFile) -> str:
+        raw = cffile.raw_filename or b""
+        label = f"entry {cffile.entry_index}"
+        if raw:
+            label += f" (raw filename 0x{raw.hex()})"
+        return label
+
+    def _folder_for_entry(self, cffile: CabFile) -> _Folder:
+        if cffile._folder_index is None or cffile._folder_index >= len(self._folders):
+            raise CorruptionError(
+                f"{self._entry_label(cffile)} references missing CFFOLDER "
+                f"{cffile._folder_index}"
+            )
+        return self._folders[cffile._folder_index]
+
+    def read_entry(self, cffile: CabFile) -> bytes:
+        """Decompress only the blocks needed for one entry."""
+        folder = self._folder_for_entry(cffile)
+        start = cffile._offset or 0
+        size = cffile._size or 0
+        if size == 0:
+            return b""
+        try:
+            blocks = self._scan_blocks(folder)
+            end = start + size
+            if end > folder.size:
+                raise CorruptionError(
+                    f"is outside its CFFOLDER "
+                    f"(offset {start} + size {size} > {folder.size})"
+                )
+            if folder.compression == COMPRESSION_TYPE_NONE:
+                return self._read_uncompressed(cffile, blocks, start, end)
+            return self._read_mszip(cffile, blocks, start, end)
+        except CorruptionError as e:
+            raise CorruptionError(f"{self._entry_label(cffile)}: {e}") from e
+
+    def _read_uncompressed(
+        self,
+        cffile: CabFile,
+        blocks: List[Tuple[int, int, int, int]],
+        start: int,
+        end: int,
+    ) -> bytes:
+        out = bytearray(end - start)
+        pos = 0
+        for data_offset, blob_comp, blob_uncomp, checksum in blocks:
+            if pos >= end:
+                break
+            if pos + blob_uncomp <= start:
+                pos += blob_uncomp
+                continue
+            payload = memoryview(self._buf)[data_offset : data_offset + blob_comp]
+            self._verify_block(checksum, blob_comp, blob_uncomp, payload)
+            chunk_start = max(start, pos)
+            chunk_end = min(end, pos + blob_uncomp)
+            out[chunk_start - start : chunk_end - start] = payload[
+                chunk_start - pos : chunk_end - pos
+            ]
+            pos += blob_uncomp
+        if pos < end:
+            raise CorruptionError(
+                f"folder ended at {pos}, expected at least {end}"
+            )
+        return bytes(out)
+
+    def _read_mszip(
+        self,
+        cffile: CabFile,
+        blocks: List[Tuple[int, int, int, int]],
+        start: int,
+        end: int,
+    ) -> bytes:
+        out = bytearray(end - start)
+        zdict = b""
+        pos = 0
+        for data_offset, blob_comp, blob_uncomp, checksum in blocks:
+            if pos >= end:
+                break
+            payload = memoryview(self._buf)[data_offset : data_offset + blob_comp]
+            self._verify_block(checksum, blob_comp, blob_uncomp, payload)
+            if payload[:2] != b"CK":
+                raise CorruptionError(
+                    "Compression header invalid "
+                    f"{payload[:2].tobytes().decode(errors='replace')}"
+                )
+            decompress = zlib.decompressobj(-zlib.MAX_WBITS, zdict=zdict)
             try:
-                buf = decompress.decompress(buf_cfdata[2:])
+                buf = decompress.decompress(payload[2:])
                 buf += decompress.flush()
             except zlib.error as e:
                 raise CorruptionError("Failed to decompress") from e
-            self._zdict = buf
-        else:
-            buf = bytes(buf_cfdata)
-        if len(buf) != blob_uncomp:
-            raise CorruptionError(
-                "decompressor result invalid, expected {:x}, got {:x}".format(
-                    blob_uncomp, len(buf)
+            if len(buf) != blob_uncomp:
+                raise CorruptionError(
+                    "decompressor result invalid, expected {:x}, got {:x}".format(
+                        blob_uncomp, len(buf)
+                    )
                 )
+            if pos + blob_uncomp > start:
+                chunk_start = max(start, pos)
+                chunk_end = min(end, pos + blob_uncomp)
+                out[chunk_start - start : chunk_end - start] = buf[
+                    chunk_start - pos : chunk_end - pos
+                ]
+            zdict = buf[-32768:]
+            pos += blob_uncomp
+        if pos < end:
+            raise CorruptionError(
+                f"folder ended at {pos}, expected at least {end}"
             )
-        return (hdr_sz + blob_comp, buf)
+        return bytes(out)
 
     def parse(self, buf: bytes) -> None:
         # used as internal state
         self._buf = buf
-        if self._zdict is None:
-            self._zdict = b""
+        self._folders = []
 
         offset: int = 0
 
@@ -258,5 +430,5 @@ class CabArchiveParser:
         for _ in range(nr_files):
             off_cffile += self.parse_cffile(off_cffile)
 
-        # allow reuse
-        self._zdict = None
+        # keep the parser alive so CabFile.buf can load entries lazily
+        self.cfarchive._parser = self

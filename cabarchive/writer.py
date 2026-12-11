@@ -7,7 +7,7 @@
 #
 # pylint: disable=protected-access,too-few-public-methods
 
-from typing import List, TYPE_CHECKING
+from typing import List, Optional, Tuple, TYPE_CHECKING
 import struct
 import zlib
 
@@ -27,11 +27,16 @@ if TYPE_CHECKING:
 
 class CabArchiveWriter:
     def __init__(
-        self, cfarchive: "CabArchive", compress: bool = False, sort: bool = True
+        self,
+        cfarchive: "CabArchive",
+        compress: bool = False,
+        sort: bool = True,
+        encoding: Optional[str] = None,
     ) -> None:
         self.cfarchive: "CabArchive" = cfarchive
         self.compress: bool = compress
         self.sort: bool = sort
+        self.encoding = encoding
 
     def write(self) -> bytes:
 
@@ -41,8 +46,16 @@ class CabArchiveWriter:
             for fn in sorted(self.cfarchive.keys()):
                 cffiles.append(self.cfarchive[fn])
         else:
-            cffiles.extend(self.cfarchive.values())
-        cfdata_linear = b"".join([f.buf for f in cffiles if f.buf])
+            cffiles.extend(self.cfarchive.entries)
+
+        # resolve filenames once so size calculation and data always agree
+        names: List[Tuple[CabFile, bytes]] = []
+        for f in cffiles:
+            raw_filename = f._filename_bytes(self.encoding)
+            if raw_filename is None:
+                continue
+            names.append((f, raw_filename))
+        cfdata_linear = b"".join([f.buf for f, _ in names if f.buf])
 
         # _chunkify and compress with a fixed size
         chunks = _chunkify(cfdata_linear, 0x8000)
@@ -60,12 +73,8 @@ class CabArchiveWriter:
         # create header
         archive_size = struct.calcsize(FMT_CFHEADER)
         archive_size += struct.calcsize(FMT_CFFOLDER)
-        for f in cffiles:
-            if not f._filename_win32:
-                continue
-            archive_size += (
-                struct.calcsize(FMT_CFFILE) + len(f._filename_win32.encode()) + 1
-            )
+        for _, raw_filename in names:
+            archive_size += struct.calcsize(FMT_CFFILE) + len(raw_filename) + 1
         for chunk in chunks_zlib:
             archive_size += struct.calcsize(FMT_CFDATA) + len(chunk)
         offset = struct.calcsize(FMT_CFHEADER)
@@ -83,7 +92,7 @@ class CabArchiveWriter:
             3,
             1,  # ver minor major
             1,  # no of CFFOLDERs
-            len(self.cfarchive),  # no of CFFILEs
+            len(names),  # no of CFFILEs
             0,  # flags
             self.cfarchive.set_id,  # setID
             0,
@@ -91,11 +100,9 @@ class CabArchiveWriter:
         data_blocks.append(st)
 
         # create folder
-        for f in cffiles:
-            if not f._filename_win32:
-                continue
+        for _, raw_filename in names:
             offset += struct.calcsize(FMT_CFFILE)
-            offset += len(f._filename_win32.encode()) + 1
+            offset += len(raw_filename) + 1
         st = struct.pack(
             FMT_CFFOLDER,
             offset,  # offset to CFDATA
@@ -106,9 +113,7 @@ class CabArchiveWriter:
 
         # create each CFFILE
         index_into = 0
-        for f in cffiles:
-            if not f._filename_win32:
-                continue
+        for f, raw_filename in names:
             st = struct.pack(
                 FMT_CFFILE,
                 len(f),  # uncompressed size
@@ -119,7 +124,7 @@ class CabArchiveWriter:
                 f._attr_encode(),
             )  # attribs
             data_blocks.append(st)
-            data_blocks.append(f._filename_win32.encode() + b"\0")
+            data_blocks.append(raw_filename + b"\0")
             index_into += len(f)
 
         # create each CFDATA

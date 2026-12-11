@@ -14,6 +14,7 @@ import datetime
 import subprocess
 import time
 import hashlib
+import tracemalloc
 
 # allows us to run this from the project root
 sys.path.append(os.path.realpath("."))
@@ -242,6 +243,97 @@ class TestInfParser(unittest.TestCase):
             )
         except FileNotFoundError as _:
             pass
+
+    @staticmethod
+    def _add_raw_entry(arc, display, raw, encoding, source, buf, utf8=False):
+        cff = CabFile(buf=buf)
+        cff._set_parsed_name(display, raw, encoding, source)
+        cff.is_name_utf8 = utf8
+        cff._filename_dirty = False
+        arc._add_entry(cff)
+
+    def test_filename_encodings_and_collisions(self):
+        # one legacy CP1252 name, one declared-UTF-8 name with the same
+        # display name, one corrupt declared-UTF-8 name, and one empty member
+        bodies = {
+            "legacy": os.urandom(1024 * 1024),
+            "unicode": os.urandom(1024 * 1024),
+            "corrupt": os.urandom(1024 * 1024),
+        }
+        arc = CabArchive()
+        self._add_raw_entry(
+            arc, "café.txt", b"caf\xe9.txt", "cp1252", "legacy", bodies["legacy"]
+        )
+        self._add_raw_entry(
+            arc,
+            "café.txt",
+            "café.txt".encode("utf-8"),
+            "utf-8",
+            "unicode",
+            bodies["unicode"],
+            utf8=True,
+        )
+        self._add_raw_entry(
+            arc, None, b"bad\xff.txt", None, "corrupt", bodies["corrupt"], utf8=True
+        )
+        self._add_raw_entry(
+            arc, "zero.bin", b"zero.bin", "cp1252", "legacy", b""
+        )
+
+        # the legacy name must not make the whole archive fail to parse
+        parsed = CabArchive(arc.save(compress=True), encoding="cp1252")
+        self.assertEqual(len(parsed.entries), 4)
+        self.assertEqual(len(parsed.errors), 1)
+        corrupt_index = parsed.get_entry(b"bad\xff.txt").entry_index
+        self.assertIn(f"entry {corrupt_index}", str(parsed.errors[0]))
+        self.assertIn("626164ff2e747874", str(parsed.errors[0]))
+
+        legacy = parsed.get_entry(b"caf\xe9.txt")
+        unicode = parsed.get_entry(b"caf\xc3\xa9.txt")
+        corrupt = parsed.get_entry(b"bad\xff.txt")
+        self.assertEqual(legacy.filename, "café.txt")
+        self.assertEqual(legacy.name_source, "legacy")
+        self.assertEqual(legacy.filename_encoding, "cp1252")
+        self.assertEqual(unicode.filename, "café.txt")
+        self.assertEqual(unicode.name_source, "unicode")
+        self.assertTrue(unicode.declared_unicode)
+        self.assertIsNone(corrupt.filename)
+        self.assertEqual(corrupt.name_source, "corrupt")
+        self.assertTrue(corrupt.is_name_corrupt)
+        self.assertEqual(corrupt.raw_filename, b"bad\xff.txt")
+
+        # colliding display names still resolve to their own bodies
+        self.assertEqual(parsed.get_entry("café.txt", 0).buf, bodies["legacy"])
+        self.assertEqual(parsed.get_entry("café.txt", 1).buf, bodies["unicode"])
+        self.assertEqual(corrupt.buf, bodies["corrupt"])
+
+        # raw names survive a save/parse round trip
+        reparsed = CabArchive(parsed.save(compress=True), encoding="cp1252")
+        self.assertEqual(
+            [cff.raw_filename for cff in reparsed.entries],
+            [cff.raw_filename for cff in parsed.entries],
+        )
+
+    def test_lazy_reading_heap(self):
+        bodies = [os.urandom(1024 * 1024) for _ in range(3)]
+        arc = CabArchive()
+        self._add_raw_entry(arc, "a.bin", b"a.bin", "cp1252", "legacy", bodies[0])
+        self._add_raw_entry(arc, "b.bin", b"b.bin", "cp1252", "legacy", bodies[1])
+        self._add_raw_entry(arc, "c.bin", b"c.bin", "cp1252", "legacy", bodies[2])
+        self._add_raw_entry(arc, "d.bin", b"d.bin", "cp1252", "legacy", b"")
+        cab = arc.save(compress=True)
+
+        # the CAB blob itself is already resident before measurements start
+        tracemalloc.start()
+        base = tracemalloc.get_traced_memory()[0]
+        parsed = CabArchive(cab, encoding="cp1252")
+        names = [cff.filename for cff in parsed.entries]
+        self.assertEqual(names, ["a.bin", "b.bin", "c.bin", "d.bin"])
+        self.assertEqual(parsed.get_entry("a.bin").buf, bodies[0])
+        self.assertEqual(parsed.get_entry("c.bin").buf, bodies[2])
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        self.assertLessEqual(peak - base, 4 * 1024 * 1024)
 
 
 if __name__ == "__main__":

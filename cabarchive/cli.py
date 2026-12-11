@@ -48,6 +48,12 @@ def main():
         help="Specify the output directory for decompression",
         default=".",
     )
+    parser.add_argument(
+        "--encoding",
+        type=str,
+        help="Code page for legacy (non-UTF-8) CAB filenames",
+        default=None,
+    )
 
     if len(sys.argv) == 1:
         print("No input files given")
@@ -59,20 +65,38 @@ def main():
             arc = CabArchive()
             try:
                 with open(fn, "rb") as f:
-                    arc.parse(f.read())
+                    arc.parse(f.read(), encoding=args.encoding)
             except NotSupportedError as e:
                 print(f"Failed to parse: {str(e)}")
                 return 1
             print(f"Parsing {fn}:")
+            for error in arc.errors:
+                print(f"Skipping name: {error}", file=sys.stderr)
             if args.info:
-                for fn in arc:
-                    print(fn)
-            for fn in arc:
-                path = os.path.join(args.outdir, fn)
+                for cffile in arc.entries:
+                    if cffile.filename is not None:
+                        print(cffile.filename)
+                    else:
+                        raw = cffile.raw_filename or b""
+                        print(f"<invalid-name-{cffile.entry_index}> (0x{raw.hex()})")
+            used_paths = set()
+            for cffile in arc.entries:
+                if cffile.filename is None:
+                    continue
+                out_name = cffile.filename
+                path = os.path.join(args.outdir, out_name)
+                if path in used_paths:
+                    base, ext = os.path.splitext(out_name)
+                    suffix = 2
+                    while path in used_paths:
+                        out_name = f"{base}#{suffix}{ext}"
+                        path = os.path.join(args.outdir, out_name)
+                        suffix += 1
+                used_paths.add(path)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, "wb") as f:
-                    print(f"Writing {fn}:")
-                    f.write(arc[fn].buf)
+                    print(f"Writing {out_name}:")
+                    f.write(cffile.buf)
     elif args.create:
         arc = CabArchive()
         try:
