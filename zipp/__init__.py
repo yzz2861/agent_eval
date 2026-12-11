@@ -121,6 +121,12 @@ class CompleteDirs(InitializedState, zipfile.ZipFile):
     def _name_set(self):
         return set(self.namelist())
 
+    def _descendants(self, at):
+        """
+        Return the names of all members below the directory ``at``.
+        """
+        return [name for name in self.namelist() if name != at and name.startswith(at)]
+
     def resolve_dir(self, name):
         """
         If the name represents a directory, return that name
@@ -188,6 +194,19 @@ class FastLookup(CompleteDirs):
     @functools.cached_property
     def _name_set_prop(self):
         return super()._name_set()
+
+    @functools.cached_property
+    def _descendants_cache(self):
+        return {}
+
+    def _descendants(self, at):
+        """
+        Return the names of all members below the directory ``at``,
+        computed on first access and cached for subsequent queries.
+        """
+        if at not in self._descendants_cache:
+            self._descendants_cache[at] = super()._descendants(at)
+        return self._descendants_cache[at]
 
 
 def _extract_text_encoding(encoding=None, *args, **kwargs):
@@ -395,7 +414,7 @@ class Path:
     def iterdir(self):
         if not self.is_dir():
             raise NotADirectoryError("Can't listdir a file")
-        subs = map(self._next, self.root.namelist())
+        subs = map(self._next, self.root._descendants(self.at))
         return filter(self._is_child, subs)
 
     def match(self, path_pattern):
@@ -416,7 +435,13 @@ class Path:
         prefix = re.escape(self.at)
         tr = Translator(seps='/')
         matches = re.compile(prefix + tr.translate(pattern)).fullmatch
-        return map(self._next, filter(matches, self.root.namelist()))
+        # A pattern that also matches the directory itself (e.g. '**')
+        # is matched against the whole archive for exact semantics.
+        if matches(self.at) and self.at in self.root._name_set():
+            candidates = self.root.namelist()
+        else:
+            candidates = self.root._descendants(self.at)
+        return map(self._next, filter(matches, candidates))
 
     def rglob(self, pattern):
         return self.glob(f'**/{pattern}')
