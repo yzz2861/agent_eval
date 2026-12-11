@@ -51,6 +51,93 @@ class Options:
 _MISSING = object()
 
 
+class MultiGetResult(list):
+    """Ordered ``multi_get`` values with optional key-based access."""
+
+    def __init__(self, keys, values):
+        super().__init__(values)
+        self.key_order = tuple(keys)
+
+    def as_dict(self):
+        return {key: value for key, value in zip(self.key_order, self)}
+
+    def keys(self):
+        return iter(self.key_order)
+
+    def items(self):
+        return zip(self.key_order, self)
+
+    def get(self, key, default=None):
+        if isinstance(key, (bytes, bytearray)):
+            key = bytes(key)
+            try:
+                position = self.key_order.index(key)
+            except ValueError:
+                return default
+            return self[position]
+        try:
+            return self[key]
+        except (IndexError, TypeError):
+            return default
+
+    def __getitem__(self, index):
+        if isinstance(index, (bytes, bytearray)):
+            key = bytes(index)
+            try:
+                position = self.key_order.index(key)
+            except ValueError as exc:
+                raise KeyError(key) from exc
+            return super().__getitem__(position)
+        return super().__getitem__(index)
+
+    def __eq__(self, other):
+        if isinstance(other, dict):
+            return self.as_dict() == other
+        if isinstance(other, (list, tuple)):
+            return list(self) == list(other)
+        return NotImplemented
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __repr__(self):
+        return "MultiGetResult(%r)" % self.as_dict()
+
+
+class _MultiKeySnapshot:
+    """One coherent source catalog and pins for an exact-key batch."""
+
+    __slots__ = ("mem_values", "l0", "levels", "readers")
+
+    def __init__(self, mem_values, l0, levels, readers):
+        self.mem_values = mem_values
+        self.l0 = l0
+        self.levels = levels
+        self.readers = readers
+
+    def release(self):
+        for reader in self.readers.values():
+            reader.release()
+
+
+def _coerce_keys(keys):
+    if isinstance(keys, (bytes, bytearray)):
+        raise TypeError("keys must be an iterable of bytes keys, not one key")
+    try:
+        raw_keys = list(keys)
+    except TypeError as exc:
+        raise TypeError("keys must be an iterable of bytes keys") from exc
+    normalized = []
+    for key in raw_keys:
+        if not isinstance(key, (bytes, bytearray)):
+            raise TypeError("key must be bytes")
+        normalized.append(bytes(key))
+    return normalized
+
+
 class DB:
     def __init__(self, path, options=None):
         self.path = path
@@ -519,6 +606,119 @@ class DB:
         """Release every pin taken by a matching _snapshot_sources call."""
         for r in readers.values():
             r.release()
+
+    def _capture_multi_key_snapshot(self, keys):
+        """Capture one version for ``keys`` and pin only relevant segments.
+
+        The manifest catalog and all selected reader pins are taken while the
+        DB lock is held, so a flush or compaction cannot swap a source between
+        the catalog snapshot and pin acquisition.  Memtable records for the
+        requested exact keys are copied at the same instant; immutable SST
+        files remain safe to read after the DB lock is released.
+        """
+        with self._lock:
+            self._check_open()
+            mem_sources = [self._active] + [
+                mem for mem, _ in reversed(self._frozen)
+            ]
+            mem_values = {}
+            for key in keys:
+                for mem in mem_sources:
+                    hit = mem.get(key)
+                    if hit is not None:
+                        mem_values[key] = hit
+                        break
+
+            l0 = list(self._manifest.levels[0])  # newest-first
+            levels = [list(level) for level in self._manifest.levels[1:]]
+
+            relevant_metas = []
+            relevant_ids = set()
+
+            def remember(meta):
+                if meta.id not in relevant_ids:
+                    relevant_ids.add(meta.id)
+                    relevant_metas.append(meta)
+
+            for meta in l0:
+                if any(meta.overlaps(key, key) for key in keys):
+                    remember(meta)
+            for level in levels:
+                for key in keys:
+                    meta = _level_find(level, key)
+                    if meta is not None:
+                        remember(meta)
+
+            readers = {}
+            for meta in relevant_metas:
+                reader = self._readers.get(meta.id)
+                if reader is not None and reader.acquire():
+                    readers[meta.id] = reader
+
+            return _MultiKeySnapshot(mem_values, l0, levels, readers)
+
+    @staticmethod
+    def _record_or_default(hit, default):
+        _seqno, op, value = hit
+        return default if op == OP_DELETE else value
+
+    def _read_snapshot_key(self, snapshot, key, default):
+        hit = snapshot.mem_values.get(key)
+        if hit is not None:
+            return self._record_or_default(hit, default)
+
+        for meta in snapshot.l0:
+            if not meta.overlaps(key, key):
+                continue
+            reader = snapshot.readers.get(meta.id)
+            if reader is None:
+                continue
+            hit = reader.get(key)
+            if hit is not None:
+                return self._record_or_default(hit, default)
+
+        for level in snapshot.levels:
+            meta = _level_find(level, key)
+            if meta is None:
+                continue
+            reader = snapshot.readers.get(meta.id)
+            if reader is None:
+                continue
+            hit = reader.get(key)
+            if hit is not None:
+                return self._record_or_default(hit, default)
+
+        return default
+
+    def multi_get(self, keys, default=None):
+        """Read several exact keys from one coherent database version.
+
+        Returns a :class:`MultiGetResult` in the same order as ``keys``.
+        Missing keys and tombstones produce ``default`` (``None`` by default).
+        The batch uses one catalog/memtable snapshot and pins only SSTables
+        whose key ranges can contain one of the requested keys.
+        """
+        key_list = _coerce_keys(keys)
+        snapshot = self._capture_multi_key_snapshot(key_list)
+        try:
+            values = [
+                self._read_snapshot_key(snapshot, key, default)
+                for key in key_list
+            ]
+            return MultiGetResult(key_list, values)
+        finally:
+            snapshot.release()
+
+    def get_many(self, keys, default=None):
+        """Mapping-style alias for :meth:`multi_get`.
+
+        The returned :class:`MultiGetResult` supports both ordered positional
+        access and lookup by bytes key; use ``as_dict()`` for a plain dict.
+        """
+        return self.multi_get(keys, default=default)
+
+    mget = multi_get
+    consistent_multi_get = multi_get
 
     def get(self, key, default=None):
         if not isinstance(key, (bytes, bytearray)):

@@ -26,6 +26,8 @@ db.put(b"user:1", b"alice")     # durable on return (sync=True by default)
 assert db.get(b"user:1") == b"alice"
 db.delete(b"user:1")            # tombstone
 assert db.get(b"user:1") is None
+results = db.multi_get([b"user:1", b"user:2"], default=None)
+assert results == [None, None]   # one coherent batch version; deleted/missing use default
 
 for k, v in db.scan(b"user:", b"user;"):   # sorted, deduped, tombstone-free
     print(k, v)
@@ -154,6 +156,10 @@ db = lsmdb.open(path, options=lsmdb.Options(
 
 db.put(key, value)        # bytes -> bytes, durable on return
 db.get(key, default=None) # -> value | default
+db.multi_get(keys, default=None)
+                          # ordered MultiGetResult from one snapshot; missing
+                          # keys/tombstones return default; key indexing/as_dict
+db.get_many(keys, default=None)  # same batch result with mapping-style access
 db.delete(key)            # tombstone
 db.scan(lo, hi)           # yields (key, value), sorted, [lo, hi), streaming
 db.items() / db.keys()    # full iteration
@@ -224,8 +230,9 @@ LSMDB_BATTERY_N=200000 python tests/oracle_test.py
 
 ## Limitations (engineer honesty)
 
-- Single machine, single writer process. Not distributed, not MVCC, no
-  snapshots-across-transactions.
+- Single machine, single writer process. Not distributed and no write
+  transactions; `multi_get` gives one point-in-time version for an exact-key
+  batch, but there is no general multi-statement MVCC snapshot.
 - Pure-Python performance is modest by design — the project optimizes for
   correctness and readability. Block size, bloom filter, and sparse index are
   the tuning levers; the block reader is a clean seam for a future C/Cython swap.

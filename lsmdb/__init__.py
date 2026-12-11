@@ -15,7 +15,7 @@ Quick start::
     db.close()
 """
 
-from .db import DB, Options, open
+from .db import DB, MultiGetResult, Options, open
 from .errors import (
     ClosedError,
     CorruptionError,
@@ -34,5 +34,6 @@ __all__ = [
     "CorruptionError",
     "DatabaseLockedError",
     "ClosedError",
+    "MultiGetResult",
     "__version__",
 ]
