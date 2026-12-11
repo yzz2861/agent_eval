@@ -128,6 +128,11 @@ record (the newest) per key.
   earlier WAL segments are obsolete *before* deleting them. If the process dies
   between the manifest save and the WAL delete, recovery **skips** the stale WAL
   instead of replaying its old, low-seqno records over the newer SSTables.
+- **Recovery is restartable.** WAL replay flushes the recovered memtable to a
+  durable SSTable, publishes that file plus the new log number in one manifest
+  commit, and only then deletes the obsolete WAL segments. A crash before the
+  commit leaves the WAL intact for another replay; a crash after it leaves only
+  harmless WAL/orphan cleanup for the next open.
 
 The crash test models this exactly: a child process applies a deterministic op
 sequence with `sync=True`, recording each acknowledged op, and is `SIGKILL`'d at

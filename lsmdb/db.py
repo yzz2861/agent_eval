@@ -68,7 +68,21 @@ class DB:
         self._acquire_lock()
         try:
             self._open()
-        except Exception:
+        except BaseException:
+            # A simulated abrupt stop may bypass normal exception handling.
+            # Always drop the directory lock and file handles before propagating.
+            if self._wal is not None:
+                try:
+                    self._wal.close()
+                except Exception:
+                    pass
+                self._wal = None
+            for reader in self._readers.values():
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+            self._readers.clear()
             self._release_lock()
             raise
 
@@ -122,6 +136,12 @@ class DB:
                     self._readers[m.id] = SSTableReader(path)
                 except (OSError, CorruptionError):
                     level.remove(m)
+
+        # Remove leftovers from an interrupted recovery before replaying the
+        # WAL. A recovery flush uses the manifest's next file id, so without
+        # this cleanup each interrupted open could leave another unpublished
+        # SSTable behind even though the WAL still contains all the data.
+        self._gc()
 
         # recover from WAL segments (oldest -> newest)
         self._recover_wal()
@@ -181,7 +201,10 @@ class DB:
         return m
 
     def _next_wal_id(self):
-        max_id = -1
+        # Never reuse a WAL id at or below the manifest's log floor: those ids
+        # are defined to be obsolete, so a new acknowledged write placed there
+        # would be discarded on the next recovery.
+        max_id = self._manifest.log_number - 1
         for name in os.listdir(self.path):
             if name.startswith("wal_") and name.endswith(".log"):
                 try:
@@ -242,17 +265,24 @@ class DB:
         self._manifest.next_seqno = max(self._manifest.next_seqno, max_seq + 1)
 
         if any_records and len(recovered) > 0:
-            # flush the recovered memtable to an SSTable so re-replay is bounded
+            # Flush the recovered memtable to an SSTable so re-replay is
+            # bounded. The SSTable is only an intermediate artifact until the
+            # manifest below names it and records the WAL floor.
             self._flush_memtable_to_sst(recovered)
-            # recovered data is now durable in an SSTable; advance log_number
-            # past every live WAL and drop them.
+            # Publish the recovered SSTable and advance log_number past every
+            # live WAL BEFORE deleting any WAL segment. If we crash after this
+            # commit, recovery skips the stale WAL and reads the SSTable. If we
+            # crash before it, the WAL is still intact and replay is retried.
+            # Deleting first would create a window where neither the old
+            # manifest nor the WAL names the acknowledged records.
             self._manifest.log_number = (live_wals[-1][0] + 1) if live_wals else log_floor
+            self._manifest.save()
+            # The commit point has passed; these WALs are now obsolete.
             for wid, name in live_wals:
                 try:
                     os.remove(os.path.join(self.path, name))
                 except OSError:
                     pass
-            self._manifest.save()
 
     # ---- GC -------------------------------------------------------------
     def _gc(self):

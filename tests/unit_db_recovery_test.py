@@ -9,6 +9,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import lsmdb  # noqa: E402
+from lsmdb.manifest import Manifest  # noqa: E402
 
 
 def _opt():
@@ -157,6 +158,74 @@ def test_empty_value_and_binary_keys():
         assert db.get(b"k") == b""
         assert db.get(b"\x00\xff\n\r") == b"\x00\x01"
         db.close()
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_recovery_survives_repeated_interruption():
+    path = tempfile.mkdtemp(prefix="lsm-recovery-crash-")
+    try:
+        opt = lsmdb.Options(memtable_max_bytes=1 << 20, sync=True,
+                            block_size=256)
+        old = {b"old%02d" % i: b"old" for i in range(8)}
+        new = {b"new%03d" % i: b"new-%03d" % i for i in range(192)}
+
+        db = lsmdb.open(path, options=opt)
+        for k, v in old.items():
+            db.put(k, v)
+        db.flush()
+        for k, v in new.items():
+            db.put(k, v)
+        # Simulate the original hard stop: acknowledged records remain in WAL,
+        # without running close()/flush().
+        db._wal.close()
+        db._release_lock()
+        db._closed = True
+
+        def unpublished_ssts():
+            live = Manifest.load(path).live_filenames()
+            return {
+                name for name in os.listdir(path)
+                if name.startswith("sst_") and name.endswith(".sst")
+                and name not in live
+            }
+
+        original_save = Manifest.save
+        for attempt in range(3):
+            def interrupted_save(_manifest):
+                raise RuntimeError("recovery interrupted %d" % attempt)
+
+            Manifest.save = interrupted_save
+            try:
+                lsmdb.open(path, options=opt)
+                assert False, "open should have been interrupted"
+            except RuntimeError:
+                pass
+            finally:
+                Manifest.save = original_save
+            assert len(unpublished_ssts()) <= 1
+
+        expected = dict(old)
+        expected.update(new)
+        expected[b"next"] = b"confirmed"
+
+        db = lsmdb.open(path, options=opt)
+        db.put(b"next", b"confirmed")
+        # The new active WAL must also outlive another hard stop. Its id has to
+        # stay above the log floor published by the recovery above.
+        db._wal.close()
+        db._release_lock()
+        db._closed = True
+
+        db = lsmdb.open(path, options=opt)
+        assert dict(db.scan(None, None)) == expected
+        db.close()
+        assert not unpublished_ssts()
+
+        db = lsmdb.open(path, options=opt)
+        assert dict(db.scan(None, None)) == expected
+        db.close()
+        assert not unpublished_ssts()
     finally:
         shutil.rmtree(path, ignore_errors=True)
 
