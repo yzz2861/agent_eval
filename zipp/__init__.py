@@ -19,7 +19,28 @@ import zipfile
 from ._functools import none_as, save_method_args
 from .glob import Translator
 
-__all__ = ['Path']
+__all__ = [
+    'Path',
+    'EntryTime',
+    'TimeView',
+    'build_time_view',
+    'parse_extended_timestamp',
+]
+
+_LAZY_TIMEVIEW_NAMES = {
+    'EntryTime',
+    'TimeView',
+    'build_time_view',
+    'parse_extended_timestamp',
+}
+
+
+def __getattr__(name):
+    if name in _LAZY_TIMEVIEW_NAMES:
+        from . import timeview
+
+        return getattr(timeview, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 def _parents(path):
