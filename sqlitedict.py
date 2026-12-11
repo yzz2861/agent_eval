@@ -33,6 +33,7 @@ import tempfile
 import threading
 import logging
 import traceback
+import time
 from base64 import b64decode, b64encode
 import weakref
 
@@ -82,6 +83,24 @@ logger = logging.getLogger(__name__)
 _REQUEST_CLOSE = '--close--'
 _REQUEST_COMMIT = '--commit--'
 _RESPONSE_NO_MORE = '--no more--'
+
+
+class SqliteOpenTimeout(TimeoutError):
+    """Raised when background SqliteDict initialization exceeds its timeout."""
+
+    def __init__(self, timeout, elapsed=None, filename=None):
+        self.timeout = timeout
+        self.elapsed = elapsed
+        self.filename = filename
+
+        message = "Timed out waiting for SqliteDict to open"
+        if filename is not None:
+            message += " for %r" % filename
+        if elapsed is not None:
+            message += " after %.3f seconds (limit %.3f seconds)" % (elapsed, timeout)
+        else:
+            message += " after %.3f seconds" % timeout
+        super(SqliteOpenTimeout, self).__init__(message)
 
 #
 # We work with weak references for better memory efficiency.
@@ -183,7 +202,13 @@ class SqliteDict(DictClass):
         object.
         The default is to use pickle.
 
-        The `timeout` defines the maximum time (in seconds) to wait for initial Thread startup.
+        The `timeout` defines the maximum time (in seconds) to wait for the
+        background connection and its initial setup.  If opening does not finish
+        in time, `SqliteOpenTimeout` (a `TimeoutError` subclass) is raised and
+        the initialization is cancelled.  A connection that becomes ready later
+        is closed and its worker thread exits; it cannot become the dictionary's
+        write handle.  Pass `None` to wait indefinitely.  The default of five
+        seconds keeps normal fast opens on their original path.
 
         """
         self.in_temp = filename is None
@@ -218,8 +243,12 @@ class SqliteDict(DictClass):
         self.decode_key = decode_key
         self._outer_stack = outer_stack
 
+        if timeout is not None and timeout < 0:
+            raise ValueError("timeout must be a non-negative number of seconds or None")
+        self.timeout = timeout
+
         logger.debug("opening Sqlite table %r in %r" % (tablename, filename))
-        self.conn = self._new_conn()
+        self.conn = self._new_conn(timeout)
         if self.flag == 'r':
             if self.tablename not in SqliteDict.get_tablenames(self.filename):
                 msg = 'Refusing to create a new table "%s" in read-only DB mode' % tablename
@@ -231,17 +260,23 @@ class SqliteDict(DictClass):
         if flag == 'w':
             self.clear()
 
-    def _new_conn(self):
-        return SqliteMultithread(
+    def _new_conn(self, timeout=None):
+        conn = SqliteMultithread(
             self.filename,
             autocommit=self.autocommit,
             journal_mode=self.journal_mode,
             outer_stack=self._outer_stack,
         )
+        try:
+            conn.wait_for_startup(timeout)
+        except SqliteOpenTimeout:
+            conn.cancel_startup()
+            raise
+        return conn
 
     def __enter__(self):
         if not hasattr(self, 'conn') or self.conn is None:
-            self.conn = self._new_conn()
+            self.conn = self._new_conn(getattr(self, 'timeout', 5))
         return self
 
     def __exit__(self, *exc_info):
@@ -460,7 +495,48 @@ class SqliteMultithread(threading.Thread):
         self._lock.acquire()
         self.exception = None
 
+        self._startup_ready = threading.Event()
+        self._startup_cancelled = threading.Event()
+
         self.start()
+
+    def wait_for_startup(self, timeout):
+        """Wait until the worker has connected and completed its initial setup."""
+        started = time.monotonic()
+        if timeout is None:
+            ready = self._startup_ready.wait()
+        else:
+            deadline = started + max(0.0, float(timeout))
+            ready = False
+            while not ready:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                # Poll in short slices so a deadline is not delayed by a coarse
+                # platform timer or scheduler wake-up latency.
+                ready = self._startup_ready.wait(min(0.001, remaining))
+        elapsed = time.monotonic() - started
+
+        if not ready:
+            raise SqliteOpenTimeout(timeout, elapsed, self.filename)
+
+        self.check_raise_error()
+
+    def cancel_startup(self):
+        """Prevent a late initialization from becoming an active connection."""
+        self._startup_cancelled.set()
+        # The worker may already be waiting on the queue after startup finished
+        # at about the same time the deadline expired.  Queue the close request
+        # as a second cleanup path for that race.
+        self.reqs.put((_REQUEST_CLOSE, None, weakref.ref(Queue()), None))
+
+    def _close_late_connection(self, conn):
+        try:
+            conn.close()
+        except Exception:
+            self.log.exception(
+                "Failed to close a connection that opened after the startup timeout"
+            )
 
     def _connect(self):
         """Connect to the underlying database.
@@ -499,6 +575,11 @@ class SqliteMultithread(threading.Thread):
             conn, cursor = self._connect()
         finally:
             self._lock.release()
+            self._startup_ready.set()
+
+        if self._startup_cancelled.is_set():
+            self._close_late_connection(conn)
+            return
 
         res_ref = None
         while True:
