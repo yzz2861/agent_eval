@@ -1,6 +1,7 @@
 """parquet - read parquet files."""
 import ast
 from collections import OrderedDict, defaultdict
+import hashlib
 import re
 import struct
 
@@ -24,6 +25,103 @@ if _HAVE_ARROW:
 # Find in names of partition files the integer matching "**part.*.parquet",
 # as 'i'.
 PART_ID = re.compile(r'.*part.(?P<i>[\d]+).parquet$')
+
+
+class Catalogue(object):
+    """A point-in-time inventory of the row groups declared by a catalogue.
+
+    The object keeps the catalogue's own row-group declarations separate from
+    later observations of the underlying files. That makes it possible to
+    detect a replacement file that reuses an old path and size.
+    """
+
+    def __init__(self, metadata_file, entries):
+        self.metadata_file = metadata_file
+        self.entries = tuple(entries)
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __len__(self):
+        return len(self.entries)
+
+    def __eq__(self, other):
+        if not isinstance(other, Catalogue):
+            return NotImplemented
+        return self.entries == other.entries
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    @property
+    def row_groups(self):
+        return [entry['row_group'] for entry in self.entries]
+
+    @property
+    def paths(self):
+        return sorted({entry['path'] for entry in self.entries})
+
+    @property
+    def generations(self):
+        return {
+            path: {
+                'size': next(entry['size'] for entry in self.entries
+                             if entry['path'] == path),
+                'digest': hashlib.sha256(''.join(
+                    entry['digest'] for entry in self.entries
+                    if entry['path'] == path
+                ).encode('ascii')).hexdigest(),
+                'row_groups': [
+                    {
+                        'index': entry['row_group'],
+                        'num_rows': entry['num_rows'],
+                        'columns': entry['columns'],
+                        'ranges': entry['ranges'],
+                        'digest': entry['digest'],
+                    }
+                    for entry in self.entries if entry['path'] == path
+                ],
+            }
+            for path in self.paths
+        }
+
+    def difference(self, other):
+        """Return paths whose current file generation does not match."""
+        if not isinstance(other, Catalogue):
+            raise TypeError("Can only compare two Catalogue objects")
+        old = self.generations
+        new = other.generations
+        mismatches = []
+        for path in sorted(set(old) | set(new)):
+            old_generation = old.get(path)
+            new_generation = new.get(path)
+            if old_generation is None or new_generation is None:
+                mismatches.append({
+                    'path': path,
+                    'old': old_generation,
+                    'new': new_generation,
+                    'reason': 'missing',
+                })
+            elif old_generation != new_generation:
+                mismatches.append({
+                    'path': path,
+                    'old': old_generation,
+                    'new': new_generation,
+                    'reason': 'generation',
+                })
+        return mismatches
+
+    def verify(self, observed=None):
+        """Check whether another catalogue still claims the same file contents."""
+        if observed is None:
+            return True
+        return not self.difference(observed)
+
+
+Catalog = Catalogue
 
 
 class ParquetFile(object):
@@ -102,6 +200,9 @@ class ParquetFile(object):
         Max/min/count of each column chunk
     fs: fsspec-compatible filesystem
         You can use this instead of open_with (otherwise, it will be inferred)
+    catalogue: Catalogue
+        Point-in-time fingerprints and row-group declarations captured by
+        ``ParquetFile.catalogue()``.
     """
     _pdm = None
     _kvm = None
@@ -357,6 +458,156 @@ class ParquetFile(object):
                 return rg.columns[0].file_path
         else:
             return self.fn
+
+    @staticmethod
+    def _normalise_row_groups(row_groups, count):
+        if row_groups is None:
+            return list(range(count))
+        if isinstance(row_groups, slice):
+            return list(range(count))[row_groups]
+        if isinstance(row_groups, (int, np.integer)):
+            row_groups = [row_groups]
+        indices = list(row_groups)
+        if any(not isinstance(index, (int, np.integer)) for index in indices):
+            raise TypeError("Row groups must be selected by integer index")
+        if any(index < -count or index >= count for index in indices):
+            raise IndexError("Row group index is outside this catalogue")
+        return sorted({index % count for index in indices})
+
+    @staticmethod
+    def _row_group_ranges(rg):
+        ranges = []
+        for chunk in rg.columns:
+            metadata = chunk.meta_data
+            starts = [metadata.data_page_offset]
+            if metadata.dictionary_page_offset is not None:
+                starts.append(metadata.dictionary_page_offset)
+            start = min(starts)
+            ranges.append((start, start + metadata.total_compressed_size))
+        return tuple(sorted(ranges))
+
+    def _read_byte_ranges(self, path, ranges):
+        merged = []
+        for start, end in sorted(ranges):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+            else:
+                merged.append((start, end))
+
+        pieces = []
+        if hasattr(self, 'fs'):
+            for start, end in merged:
+                pieces.append(self.fs.cat_file(path, start=start, end=end))
+        else:
+            with self.open(path, mode='rb') as infile:
+                for start, end in merged:
+                    infile.seek(start)
+                    pieces.append(infile.read(end - start))
+
+        return list(zip(merged, pieces))
+
+    def catalogue(self, row_groups=None):
+        """Inventory selected row groups and independently fingerprint files.
+
+        Only the selected row groups are inspected. The byte ranges are taken
+        from the column-chunk offsets in this catalogue, so data pages outside
+        those ranges are neither read nor decompressed.
+        """
+        indices = self._normalise_row_groups(row_groups, len(self.row_groups))
+        selected = [(index, self.row_groups[index]) for index in indices]
+        files = OrderedDict()
+        for index, rg in selected:
+            files.setdefault(self.row_group_filename(rg), []).append((index, rg))
+
+        entries = []
+        for path, row_groups_in_file in files.items():
+            ranges = tuple(
+                range_item
+                for _, rg in row_groups_in_file
+                for range_item in self._row_group_ranges(rg)
+            )
+            payload = self._read_byte_ranges(path, ranges)
+            file_size = None
+            if hasattr(self, 'fs'):
+                try:
+                    file_size = self.fs.info(path).get('size')
+                except Exception:
+                    file_size = None
+
+            for index, rg in row_groups_in_file:
+                digest = hashlib.sha256()
+                for start, end in self._row_group_ranges(rg):
+                    length = end - start
+                    digest.update(struct.pack('<QQ', start, length))
+                    try:
+                        (merged_start, merged_end), piece = next(
+                            item for item in payload
+                            if item[0][0] <= start and item[0][1] >= end
+                        )
+                    except StopIteration:
+                        raise ParquetException("Catalogue range could not be read")
+                    local_start = start - merged_start
+                    digest.update(piece[local_start:local_start + length])
+                entries.append({
+                    'path': path,
+                    'row_group': index,
+                    'num_rows': rg.num_rows,
+                    'columns': ['.'.join(chunk.meta_data.path_in_schema)
+                                for chunk in rg.columns],
+                    'ranges': self._row_group_ranges(rg),
+                    'size': file_size,
+                    'digest': digest.hexdigest(),
+                    'declaration': rg,
+                })
+
+        return Catalogue(self.fn, entries)
+
+    catalog = catalogue
+
+    def check_catalog(self, catalog, row_groups=None):
+        """American-spelling alias of :meth:`check_catalogue`."""
+        return self.check_catalogue(catalog, row_groups)
+
+    def verify_catalog(self, catalog, row_groups=None):
+        """American-spelling alias of :meth:`verify_catalogue`."""
+        return self.verify_catalogue(catalog, row_groups)
+
+    def compare_catalogs(self, old, new):
+        """American-spelling alias of :meth:`compare_catalogues`."""
+        return self.compare_catalogues(old, new)
+
+    def check_catalogue(self, catalogue, row_groups=None):
+        """Compare a claimed catalogue with the current underlying files."""
+        if not isinstance(catalogue, Catalogue):
+            raise TypeError("Expected a Catalogue returned by catalogue()")
+        claimed_indices = {entry['row_group'] for entry in catalogue.entries}
+        if row_groups is None:
+            indices = sorted(claimed_indices)
+        else:
+            requested = set(self._normalise_row_groups(
+                row_groups, len(self.row_groups)))
+            unknown = requested - claimed_indices
+            if unknown:
+                raise ValueError(
+                    "Catalogue does not contain row group(s): %s"
+                    % sorted(unknown))
+            indices = sorted(requested)
+        current = self.catalogue(indices)
+        claimed = Catalogue(catalogue.metadata_file, [
+            entry for entry in catalogue.entries
+            if entry['row_group'] in set(indices)
+        ])
+        return claimed.difference(current)
+
+    def verify_catalogue(self, catalogue, row_groups=None):
+        """Return True when selected catalogue declarations still match files."""
+        return not self.check_catalogue(catalogue, row_groups)
+
+    def compare_catalogues(self, old, new):
+        """Compare two explicitly claimed catalogues without reading data."""
+        if not isinstance(old, Catalogue) or not isinstance(new, Catalogue):
+            raise TypeError("Expected Catalogue objects returned by catalogue()")
+        return old.difference(new)
 
     def read_row_group_file(self, rg, columns, categories, index=None,
                             assign=None, partition_meta=None, row_filter=False,

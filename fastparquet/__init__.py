@@ -7,5 +7,5 @@ except ImportError:
 
 from fastparquet.writer import write, update_file_custom_metadata
 from fastparquet import core, schema, converted_types, api
-from fastparquet.api import ParquetFile
+from fastparquet.api import ParquetFile, Catalogue, Catalog
 from fastparquet.util import ParquetException
