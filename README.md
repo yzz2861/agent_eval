@@ -89,6 +89,22 @@ On recovery the WAL is read until EOF or the first bad/short/CRC-mismatch frame,
 then truncated there. A torn tail-write is the *expected* result of a crash and
 is not an error.
 
+**WAL ownership header** (start of every WAL written by `lsmdb`):
+
+```
+magic:8  db_id:16  crc32:4
+```
+
+`db_id` is a random identity stored in the manifest. It lets recovery prove
+that a log belongs to this database even if another database's working
+directory was merged into this one. Headerless (legacy) logs are *not* assumed
+to belong here just because their frames parse; they are reported as
+unconfirmed, ignored, and left untouched. Foreign and unconfirmed segments are
+never replayed, truncated, or garbage-collected. `db.recovery_report` exposes
+the `confirmed` / `foreign` / `unconfirmed` classification, and inspection of
+an unconfirmed segment is capped at 4 KiB so a stray huge file cannot stall
+`open()`.
+
 **SSTable** (`sst_*.sst`, sorted + immutable):
 
 ```

@@ -14,7 +14,7 @@ import json
 import os
 
 from .sstable import _fsync_dir
-from .wal import _full_fsync
+from .wal import _full_fsync, db_id_hex, generate_db_id, normalize_db_id
 
 MANIFEST_NAME = "MANIFEST"
 MANIFEST_TMP = "MANIFEST.tmp"
@@ -78,12 +78,19 @@ class Manifest:
 
     Level 0 may contain overlapping files (ordered newest-first by convention).
     Levels >= 1 contain non-overlapping files sorted by key range.
+
+    ``db_id`` is the database's persistent random identity; WAL segments carry
+    the same id so recovery can reject logs copied in from another database.
     """
 
     VERSION = 1
 
     def __init__(self, dir_path):
         self.dir = dir_path
+        # Random identity of the database that owns this manifest. WAL segments
+        # carry the same id so recovery can reject logs copied in from a
+        # different database directory. Old manifests simply do not have one.
+        self.db_id = None
         self.next_seqno = 0
         self.next_file_id = 0
         # WAL segments with id < log_number are obsolete (their data is durable
@@ -95,6 +102,28 @@ class Manifest:
         self.levels = [[]]  # at least L0 exists
 
     # ---- construction helpers ------------------------------------------
+    def ensure_db_id(self):
+        """Assign an identity if this manifest predates ownership ids.
+
+        Returns True when a new id was generated.
+        """
+        if not self.db_id:
+            self.db_id = generate_db_id()
+            return True
+        return False
+
+    @property
+    def db_id_bytes(self):
+        return normalize_db_id(self.db_id)
+
+    @property
+    def database_id(self):
+        return self.db_id
+
+    @property
+    def db_uuid(self):
+        return self.db_id
+
     def alloc_file_id(self):
         fid = self.next_file_id
         self.next_file_id += 1
@@ -126,6 +155,7 @@ class Manifest:
     def to_dict(self):
         return {
             "version": self.VERSION,
+            "db_id": db_id_hex(self.db_id),
             "next_seqno": self.next_seqno,
             "next_file_id": self.next_file_id,
             "log_number": self.log_number,
@@ -172,6 +202,15 @@ class Manifest:
             except (OSError, ValueError):
                 continue
             m = cls(dir_path)
+            db_id = d.get("db_id")
+            if db_id:
+                # Validate early so a corrupt/malformed id cannot silently make
+                # every WAL look foreign.
+                try:
+                    normalize_db_id(db_id)
+                except (TypeError, ValueError):
+                    db_id = None
+            m.db_id = db_id
             m.next_seqno = d["next_seqno"]
             m.next_file_id = d["next_file_id"]
             m.log_number = d.get("log_number", 0)

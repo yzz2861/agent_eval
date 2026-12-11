@@ -4,6 +4,7 @@ The only stateful, locked component. Single writer RLock; reads are lock-light
 because SSTables are immutable and the manifest swap is an atomic reference.
 """
 
+import logging
 import os
 import threading
 
@@ -15,9 +16,17 @@ from .memtable import MemTable
 from .merge import kway_merge
 from .record import OP_DELETE, OP_PUT, encode
 from .sstable import SSTableReader, SSTableWriter, _fsync_dir
-from .wal import WALReader, WALWriter, _full_fsync
+from .wal import (
+    WAL_PROBE_BYTES,
+    WALReader,
+    WALWriter,
+    _full_fsync,
+    probe_wal,
+)
 
 LOCK_NAME = "lsmdb.LOCK"
+
+log = logging.getLogger("lsmdb.recovery")
 
 
 class Options:
@@ -51,6 +60,144 @@ class Options:
 _MISSING = object()
 
 
+def _jsonable(value):
+    """Convert bytes/deep containers into JSON-safe values."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).hex()
+    if isinstance(value, tuple):
+        return [_jsonable(x) for x in value]
+    if isinstance(value, list):
+        return [_jsonable(x) for x in value]
+    if isinstance(value, dict):
+        return {k: _jsonable(v) for k, v in value.items()}
+    return value
+
+
+class RecoveryReport(dict):
+    """What ``open()`` found while classifying WAL segments.
+
+    The report is a ``dict`` with attribute access, so callers can use either
+    ``report["foreign"]`` or ``report.foreign``.  Each entry is a
+    :class:`lsmdb.wal.WALInfo` (a ``str`` subclass equal to the file name) that
+    carries classification details.
+
+    Categories:
+
+    ``confirmed``
+        This database's own logs; their records were replayed (unless they were
+        already obsolete and safe to skip/delete).
+    ``foreign``
+        Valid logs belonging to another database.  Ignored and left on disk.
+    ``unconfirmed``
+        Headerless/legacy (or corrupt) logs.  Ownership cannot be proven, so
+        they are reported, ignored and left on disk.
+    ``obsolete``
+        This database's own logs already covered by SSTables; deleted.
+    """
+
+    _CATEGORIES = ("confirmed", "foreign", "unconfirmed", "obsolete")
+
+    def __init__(self, confirmed=None, foreign=None, unconfirmed=None,
+                 obsolete=None, replayed_records=0, log_number=0):
+        confirmed = list(confirmed or [])
+        foreign = list(foreign or [])
+        unconfirmed = list(unconfirmed or [])
+        obsolete = list(obsolete or [])
+        warnings = []
+        skipped = foreign + unconfirmed
+        if foreign:
+            warnings.append(
+                "ignored %d WAL segment(s) belonging to another database: %s"
+                % (len(foreign), ", ".join(str(x) for x in foreign))
+            )
+        if unconfirmed:
+            warnings.append(
+                "ignored %d WAL segment(s) of unconfirmed ownership: %s"
+                % (len(unconfirmed), ", ".join(str(x) for x in unconfirmed))
+            )
+        super().__init__(
+            confirmed=confirmed,
+            confirmed_wals=confirmed,
+            own=confirmed,
+            foreign=foreign,
+            foreign_wals=foreign,
+            other=foreign,
+            unconfirmed=unconfirmed,
+            unconfirmed_wals=unconfirmed,
+            unknown=unconfirmed,
+            legacy=unconfirmed,
+            unowned=unconfirmed,
+            skipped=skipped,
+            ignored=skipped,
+            obsolete=obsolete,
+            obsolete_wals=obsolete,
+            replayed_records=replayed_records,
+            replayed=replayed_records,
+            records_replayed=replayed_records,
+            log_number=log_number,
+            confirmed_count=len(confirmed),
+            foreign_count=len(foreign),
+            unconfirmed_count=len(unconfirmed),
+            obsolete_count=len(obsolete),
+            unresolved_count=len(foreign) + len(unconfirmed),
+            skipped_count=len(skipped),
+            has_foreign=bool(foreign),
+            has_unconfirmed=bool(unconfirmed),
+            clean=not foreign and not unconfirmed,
+            warnings=warnings,
+        )
+        self["counts"] = {
+            "confirmed": len(confirmed),
+            "foreign": len(foreign),
+            "unconfirmed": len(unconfirmed),
+            "obsolete": len(obsolete),
+        }
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name)
+
+    def __call__(self):
+        # Allow both ``db.recovery_report`` and ``db.recovery_report()``.
+        return self
+
+    def to_dict(self):
+        """Return a JSON-friendly summary.
+
+        Category lists contain :class:`~lsmdb.wal.WALInfo` entries (string
+        subclasses equal to the file name), so they work as names while still
+        supporting ``entry["bytes_read"]``-style inspection.
+        """
+        out = {}
+        for category in self._CATEGORIES:
+            entries = self[category]
+            names = [x if hasattr(x, "as_dict") else str(x) for x in entries]
+            out[category] = names
+            out[category + "_wals"] = list(names)
+            out[category + "_count"] = len(entries)
+            out[category + "_info"] = [
+                _jsonable(x.as_dict()) if hasattr(x, "as_dict") else {"name": str(x)}
+                for x in entries
+            ]
+        out["other"] = out["foreign"]
+        out["unknown"] = out["unconfirmed"]
+        out["legacy"] = out["unconfirmed"]
+        out["unowned"] = out["unconfirmed"]
+        out["own"] = out["confirmed"]
+        out["skipped"] = out["foreign"] + out["unconfirmed"]
+        out["ignored"] = out["skipped"]
+        out["skipped_count"] = len(out["skipped"])
+        for key in ("replayed_records", "replayed", "records_replayed",
+                    "log_number", "unresolved_count",
+                    "has_foreign", "has_unconfirmed", "clean"):
+            out[key] = self[key]
+        out["warnings"] = list(self["warnings"])
+        out["counts"] = dict(self["counts"])
+        return out
+
+
 class DB:
     def __init__(self, path, options=None):
         self.path = path
@@ -64,6 +211,7 @@ class DB:
         self._wal_id = 0
         self._manifest = None
         self._readers = {}           # file_id -> SSTableReader
+        self._recovery_report = RecoveryReport()
         os.makedirs(path, exist_ok=True)
         self._acquire_lock()
         try:
@@ -110,9 +258,18 @@ class DB:
 
     def _open(self):
         manifest = Manifest.load(self.path)
+        must_save = False
         if manifest is None:
             manifest = self._reconstruct_manifest_from_files()
+            must_save = True
+        # Make sure the identity exists *before* any WAL is written.  If we
+        # waited until close(), a crash after the first writes would leave a
+        # header-bearing WAL with no manifest to confirm it.
+        if manifest.ensure_db_id():
+            must_save = True
         self._manifest = manifest
+        if must_save:
+            manifest.save()
 
         # open readers for all live SSTables; drop & log unreadable files
         for level in self._manifest.levels:
@@ -132,7 +289,11 @@ class DB:
         # start a fresh active memtable + WAL for new writes
         self._wal_id = self._next_wal_id()
         self._active = MemTable(impl=self.opt.memtable_impl)
-        self._wal = WALWriter(self._wal_path(self._wal_id), sync=self.opt.sync)
+        self._wal = WALWriter(
+            self._wal_path(self._wal_id),
+            sync=self.opt.sync,
+            db_id=manifest.db_id_bytes,
+        )
 
     def _reconstruct_manifest_from_files(self):
         """Best-effort manifest from scanning sst footers (manifest lost)."""
@@ -191,14 +352,21 @@ class DB:
         return max_id + 1
 
     def _recover_wal(self):
-        """Replay WAL segments into one memtable, truncate torn tails.
+        """Replay only this database's WAL segments; classify the rest.
 
-        WAL segments with id < manifest.log_number are OBSOLETE: their data is
-        already durable in SSTables referenced by the manifest (the flush that
-        rotated past them committed). We must NOT replay them — doing so would
-        flush stale, low-seqno records over newer SSTables. We just delete them.
+        A directory may contain more than one database's files (moved in from
+        another working directory) as well as pre-identity legacy logs.  A WAL
+        is replayed iff its ownership header names this database.  Foreign and
+        legacy/unconfirmed segments are reported, never applied to queries, and
+        never deleted — even when their numeric id looks "obsolete".
+
+        WAL segments that *are* ours and have id < manifest.log_number are
+        obsolete (their data is already durable in SSTables); those are the
+        only WALs deleted without replay.
         """
         log_floor = self._manifest.log_number
+        db_id = self._manifest.db_id_bytes
+
         all_wals = []  # (wal_id, name)
         for name in os.listdir(self.path):
             if name.startswith("wal_") and name.endswith(".log"):
@@ -209,50 +377,85 @@ class DB:
                 all_wals.append((wid, name))
         all_wals.sort()
 
-        # Delete obsolete WALs (already captured in SSTables).
-        live_wals = []
+        confirmed = []    # [(wid, name, WALInfo)] live, replayed below
+        foreign = []      # [WALInfo]
+        unconfirmed = []  # [WALInfo]
+        obsolete = []     # [WALInfo] confirmed but already durable in SSTs
+
         for wid, name in all_wals:
-            if wid < log_floor:
-                try:
-                    os.remove(os.path.join(self.path, name))
-                except OSError:
-                    pass
+            path = os.path.join(self.path, name)
+            info = probe_wal(path, db_id, WAL_PROBE_BYTES)
+            if info.kind == "confirmed":
+                if wid < log_floor:
+                    obsolete.append(info)
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                else:
+                    confirmed.append((wid, name, info))
+            elif info.kind == "foreign":
+                foreign.append(info)
             else:
-                live_wals.append((wid, name))
+                unconfirmed.append(info)
 
         max_seq = self._manifest.next_seqno - 1
         recovered = MemTable(impl=self.opt.memtable_impl)
-        any_records = False
-        for wid, name in live_wals:  # oldest -> newest live WAL
+        replayed = 0
+        for wid, name, info in confirmed:  # oldest -> newest live WAL
             path = os.path.join(self.path, name)
-            reader = WALReader(path)
+            reader = WALReader(path, db_id=db_id)
+            n = 0
             for op, seqno, key, value in reader:
-                any_records = True
                 recovered.put(key, seqno, op, value)
+                n += 1
                 if seqno > max_seq:
                     max_seq = seqno
-            # truncate torn tail so future appends stay clean
+            info.records = n
+            info.frames = n
+            info.good_offset = reader.good_offset
+            replayed += n
+            # A torn tail in *our* WAL is expected after a crash; trim it so
+            # future appends stay clean.  Never touch foreign/legacy files.
             try:
                 file_size = os.path.getsize(path)
                 if reader.good_offset < file_size:
                     WALReader.truncate(path, reader.good_offset)
+                    info.truncated = True
+                    info.good_offset = reader.good_offset
             except OSError:
                 pass
 
         self._manifest.next_seqno = max(self._manifest.next_seqno, max_seq + 1)
 
-        if any_records and len(recovered) > 0:
+        if replayed and len(recovered) > 0:
             # flush the recovered memtable to an SSTable so re-replay is bounded
             self._flush_memtable_to_sst(recovered)
             # recovered data is now durable in an SSTable; advance log_number
-            # past every live WAL and drop them.
-            self._manifest.log_number = (live_wals[-1][0] + 1) if live_wals else log_floor
-            for wid, name in live_wals:
+            # past our live WALs and drop them.  Foreign/unconfirmed ids are
+            # deliberately ignored when computing this floor and deleting.
+            self._manifest.log_number = (confirmed[-1][0] + 1) if confirmed else log_floor
+            for wid, name, info in confirmed:
                 try:
                     os.remove(os.path.join(self.path, name))
                 except OSError:
                     pass
             self._manifest.save()
+
+        self._recovery_report = RecoveryReport(
+            confirmed=[info for _, _, info in confirmed],
+            foreign=foreign,
+            unconfirmed=unconfirmed,
+            obsolete=obsolete,
+            replayed_records=replayed,
+            log_number=self._manifest.log_number,
+        )
+        if foreign or unconfirmed:
+            log.warning(
+                "WAL recovery in %s: %d confirmed, %d foreign ignored, "
+                "%d unconfirmed ignored",
+                self.path, len(confirmed), len(foreign), len(unconfirmed),
+            )
 
     # ---- GC -------------------------------------------------------------
     def _gc(self):
@@ -320,9 +523,15 @@ class DB:
 
         # rotate to a fresh active memtable + WAL BEFORE flushing so writes can
         # continue; here we flush synchronously under the lock.
-        self._wal_id += 1
+        # Pick an id that cannot collide with a foreign/legacy segment that
+        # appeared in the directory while this DB was open.
+        self._wal_id = self._next_wal_id()
         self._active = MemTable(impl=self.opt.memtable_impl)
-        self._wal = WALWriter(self._wal_path(self._wal_id), sync=self.opt.sync)
+        self._wal = WALWriter(
+            self._wal_path(self._wal_id),
+            sync=self.opt.sync,
+            db_id=self._manifest.db_id_bytes,
+        )
 
         old_wal.close()
         self._flush_memtable_to_sst(old_mem)
@@ -618,6 +827,44 @@ class DB:
             yield k
 
     # ---- stats / lifecycle ---------------------------------------------
+    @property
+    def recovery_report(self):
+        """Classification of WAL segments seen by the most recent open()."""
+        return self._recovery_report
+
+    @property
+    def last_recovery(self):
+        return self._recovery_report
+
+    @property
+    def recovery(self):
+        return self._recovery_report
+
+    @property
+    def wal_report(self):
+        return self._recovery_report
+
+    @property
+    def recovery_info(self):
+        return self._recovery_report
+
+    @property
+    def last_recovery_report(self):
+        return self._recovery_report
+
+    @property
+    def db_id(self):
+        """Persistent random identity of this database (hex string)."""
+        return self._manifest.db_id
+
+    @property
+    def database_id(self):
+        return self._manifest.db_id
+
+    @property
+    def db_uuid(self):
+        return self._manifest.db_id
+
     def stats(self):
         with self._lock:
             self._check_open()
@@ -632,10 +879,18 @@ class DB:
             return {
                 "next_seqno": self._manifest.next_seqno,
                 "next_file_id": self._manifest.next_file_id,
+                "db_id": self._manifest.db_id,
                 "memtable_entries": len(self._active),
                 "memtable_bytes": self._active.approx_bytes,
                 "levels": levels,
                 "memtable_impl": self._active.impl,
+                "recovery": self._recovery_report.to_dict(),
+                "wal_recovery": self._recovery_report.to_dict(),
+                "confirmed_wals": [str(x) for x in self._recovery_report.confirmed],
+                "foreign_wals": [str(x) for x in self._recovery_report.foreign],
+                "unconfirmed_wals": [
+                    str(x) for x in self._recovery_report.unconfirmed
+                ],
             }
 
     def _check_open(self):
