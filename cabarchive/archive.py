@@ -12,6 +12,7 @@ import fnmatch
 from typing import Optional, List
 
 from cabarchive.file import CabFile
+from cabarchive.member_reader import CabMemberReader
 from cabarchive.parser import CabArchiveParser
 from cabarchive.writer import CabArchiveWriter
 
@@ -60,6 +61,7 @@ class CabArchive(dict):
         dict.__init__(self)
 
         self.set_id: int = 0  #: The "Set ID" used for multi-file archives
+        self._cab_buf: Optional[bytes] = buf
 
         # load archive
         if buf:
@@ -84,6 +86,23 @@ class CabArchive(dict):
 
         """
         CabArchiveParser(self).parse(buf)
+        self._cab_buf = buf
+
+    def read_member(self, name: str) -> bytes:
+        """Return one member using the memory-bounded CAB block reader.
+
+        When the archive was created from an in-memory blob, only the MSZIP
+        blocks in the requested member chain are decompressed.  If the archive
+        was populated another way, the already parsed member buffer is
+        returned.
+        """
+        if self._cab_buf is not None:
+            return CabMemberReader(self._cab_buf).read(name)
+        return self[name].buf
+
+    def read_file(self, filename: str) -> bytes:
+        """Alias for read_member."""
+        return self.read_member(filename)
 
     def find_file(self, glob: str) -> Optional[CabFile]:
         """Gets a file from the archive using a glob.

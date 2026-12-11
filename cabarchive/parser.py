@@ -22,6 +22,7 @@ from cabarchive.utils import (
     _checksum_compute,
 )
 from cabarchive.errors import CorruptionError, NotSupportedError
+from cabarchive.member_reader import CabMemberReader
 
 if TYPE_CHECKING:
     from cabarchive.archive import CabArchive
@@ -81,6 +82,10 @@ class CabArchiveParser:
 
         # return offset to next entry
         return 16 + i + 1
+
+    def read_member(self, name: str) -> bytes:
+        """Read one member from the parsed CAB buffer using minimal blocks."""
+        return CabMemberReader(self._buf).read(name)
 
     def parse_cffolder(self, offset: int) -> None:
         """Parse a CFFOLDER entry"""

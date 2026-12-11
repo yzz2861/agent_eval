@@ -13,7 +13,8 @@ import argparse
 
 sys.path.append(os.path.realpath("."))
 
-from cabarchive import CabArchive, CabFile, NotSupportedError
+from cabarchive import CabArchive, CabFile, NotSupportedError, read_member
+from cabarchive.errors import CorruptionError
 
 
 def main():
@@ -48,12 +49,39 @@ def main():
         help="Specify the output directory for decompression",
         default=".",
     )
+    parser.add_argument(
+        "--member",
+        type=str,
+        help="Read one member by name and write its bytes to standard output",
+    )
+    parser.add_argument(
+        "--member-output",
+        type=str,
+        help="Write the member selected with --member to this file",
+    )
 
     if len(sys.argv) == 1:
         print("No input files given")
         return 1
 
     args, argv = parser.parse_known_args()
+    if args.member:
+        if not argv:
+            parser.error("--member requires a CAB input file")
+        try:
+            with open(argv[0], "rb") as cab_file:
+                cab_buf = cab_file.read()
+            member_buf = read_member(cab_buf, args.member)
+        except (CorruptionError, NotSupportedError, KeyError, OSError) as exc:
+            print(f"Failed to read member: {exc}", file=sys.stderr)
+            return 1
+        if args.member_output:
+            with open(args.member_output, "wb") as member_file:
+                member_file.write(member_buf)
+        else:
+            sys.stdout.buffer.write(member_buf)
+        return 0
+
     if args.decompress:
         for fn in argv:
             arc = CabArchive()
@@ -107,4 +135,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

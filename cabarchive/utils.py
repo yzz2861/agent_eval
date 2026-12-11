@@ -9,7 +9,7 @@
 
 import struct
 
-from typing import List
+from typing import List, Union
 
 FMT_CFHEADER = "<4sxxxxIxxxxIxxxxBBHHHHH"
 FMT_CFHEADER_RESERVE = "<HBB"
@@ -27,7 +27,7 @@ def _chunkify(arr: bytes, size: int) -> List[memoryview]:
     return arrs
 
 
-def _checksum_compute(buf: bytes, seed: int = 0) -> int:
+def _checksum_compute(buf: Union[bytes, memoryview], seed: int = 0) -> int:
     """Compute the MS cabinet checksum"""
     csum: int = seed
     n_words = len(buf) // 4
