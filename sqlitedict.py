@@ -378,6 +378,59 @@ class SqliteDict(DictClass):
             self.conn.commit(blocking)
     sync = commit
 
+    @staticmethod
+    def paired_commit(first, second, first_items=(), second_items=(), timeout=5):
+        """
+        Atomically store `first_items` in `first` and `second_items` in `second`.
+
+        Both dicts must live in the same database file (different tables).  All
+        items are written inside a single transaction with one commit boundary:
+        either every item lands in both tables, or none of them do.  If any item
+        fails (e.g. the second table rejects its record), the transaction is
+        rolled back and both tables keep their previous state; the exception is
+        re-raised to the caller.  Once the commit succeeds, other connections
+        immediately see the matching values in both tables.
+
+        `first_items` and `second_items` accept a dict or an iterable of
+        (key, value) pairs, mirroring `update`.  Each table's own `encode_key`
+        and `encode` functions are used to serialize its items.
+
+        Single-table usage via the regular methods is unaffected.  Note the
+        paired write runs on its own connection, so it may block (up to
+        `timeout` seconds) if either dict holds uncommitted writes.
+        """
+        if first.filename == ':memory:':
+            raise ValueError('paired_commit requires a shared database file, not :memory:')
+        if os.path.abspath(first.filename) != os.path.abspath(second.filename):
+            raise ValueError('paired_commit requires both dicts to share the same database file')
+        if first.flag == 'r' or second.flag == 'r':
+            raise RuntimeError('Refusing to write to read-only SqliteDict')
+
+        def normalize(d, items):
+            try:
+                items = items.items()
+            except AttributeError:
+                pass
+            return [(d.encode_key(key), d.encode(value)) for key, value in items]
+
+        batches = (
+            (first, normalize(first, first_items)),
+            (second, normalize(second, second_items)),
+        )
+
+        conn = sqlite3.connect(first.filename, timeout=timeout)
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            for d, items in batches:
+                stmt = 'REPLACE INTO "%s" (key, value) VALUES (?, ?)' % d.tablename
+                conn.executemany(stmt, items)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def close(self, do_log=True, force=False):
         if do_log:
             logger.debug("closing %s" % self)
