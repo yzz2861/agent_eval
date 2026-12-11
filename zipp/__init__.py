@@ -7,6 +7,7 @@ https://github.com/python/importlib_metadata/wiki/Development-Methodology
 for more detail.
 """
 
+import collections
 import functools
 import io
 import itertools
@@ -19,7 +20,7 @@ import zipfile
 from ._functools import none_as, save_method_args
 from .glob import Translator
 
-__all__ = ['Path']
+__all__ = ['Path', 'MergedView', 'MergedItem']
 
 
 def _parents(path):
@@ -445,3 +446,285 @@ class Path:
         if parent_at:
             parent_at += '/'
         return self._next(parent_at)
+
+
+class MergedItem:
+    """
+    A single entry in a :class:`MergedView`.
+
+    ``identity`` is the normalized path shared by every spelling;
+    ``spellings`` retains each original member name found in the
+    archive, and ``values`` reads each of them in the same order.
+    """
+
+    def __init__(self, view, identity, spellings):
+        self._view = view
+        self.identity = identity
+        self.spellings = tuple(spellings)
+
+    def __repr__(self):
+        return (
+            f'{self.__class__.__name__}'
+            f'({self.identity!r}, spellings={self.spellings!r})'
+        )
+
+    def __eq__(self, other):
+        if self.__class__ is not other.__class__:
+            return NotImplemented
+        return (self._view.root, self.identity) == (
+            other._view.root,
+            other.identity,
+        )
+
+    def __hash__(self):
+        return hash((self._view.root, self.identity))
+
+    @property
+    def name(self):
+        """
+        The final segment of the identity.
+        """
+        return self.identity.rstrip('/').rpartition('/')[2]
+
+    @property
+    def is_dir(self):
+        return self.identity.endswith('/')
+
+    @property
+    def values(self):
+        """
+        The contents of each original spelling, in order.
+        """
+        if self.is_dir:
+            raise IsADirectoryError(self.identity)
+        return tuple(map(self._view.root.read, self.spellings))
+
+    def open(self):
+        """
+        Open a binary stream for each original spelling, in order.
+        """
+        if self.is_dir:
+            raise IsADirectoryError(self.identity)
+        return list(map(self._view.root.open, self.spellings))
+
+
+class _MergedIndex:
+    """
+    Identity index over the members of a zip file.
+
+    Built exactly once, on construction, and shared by every
+    :class:`MergedView` derived from it, so directory queries only
+    ever consider the candidates within the queried directory and
+    never read member contents.
+    """
+
+    def __init__(self, source):
+        self.root = FastLookup.make(source)
+        self.buckets = self._build()
+
+    @staticmethod
+    def identity(name):
+        r"""
+        Compute the canonical identity of a member name.
+
+        Backslashes are treated as forward slashes, and dot segments
+        and empty segments are removed.
+
+        >>> _MergedIndex.identity('a/b.txt')
+        'a/b.txt'
+        >>> _MergedIndex.identity('a\\b.txt')
+        'a/b.txt'
+        >>> _MergedIndex.identity('a/./b.txt')
+        'a/b.txt'
+        >>> _MergedIndex.identity('a//b.txt')
+        'a/b.txt'
+        >>> _MergedIndex.identity('a/b/')
+        'a/b/'
+        >>> _MergedIndex.identity('')
+        ''
+        """
+        is_dir = name.endswith(('/', '\\'))
+        segments = name.replace('\\', '/').split('/')
+        core = '/'.join(seg for seg in segments if seg not in ('', '.'))
+        return core + '/' if is_dir and core else core
+
+    @staticmethod
+    def _parent(identity):
+        """
+        Compute the identity of the directory containing identity.
+
+        >>> _MergedIndex._parent('a/b.txt')
+        'a/'
+        >>> _MergedIndex._parent('a/b/')
+        'a/'
+        >>> _MergedIndex._parent('a.txt')
+        ''
+        """
+        parent, _sep, _leaf = identity.rstrip('/').rpartition('/')
+        if parent:
+            parent += '/'
+        return parent
+
+    def _build(self):
+        """
+        Map each directory identity to its merged children.
+
+        Children map their own identity to the original spellings
+        found in the archive, in archive order.
+        """
+        buckets = collections.defaultdict(dict)
+        for name in self.root.namelist():
+            identity = self.identity(name)
+            buckets[self._parent(identity)].setdefault(identity, []).append(name)
+        return buckets
+
+
+class MergedView:
+    r"""
+    An explicit directory view of a zip file, merging member names
+    that differ only in path separator spelling.
+
+    Consider a zip file where the same item is stored with forward
+    slashes, backslashes, and dot segments::
+
+        >>> data = io.BytesIO()
+        >>> zf = zipfile.ZipFile(data, 'w')
+        >>> zf.writestr('a/b.txt', 'forward slash')
+        >>> zf.writestr('a\\b.txt', 'backslash')
+        >>> zf.writestr('a/./b.txt', 'dot segment')
+        >>> zf.writestr('a/c.txt', 'see')
+        >>> zf.filename = 'mem/merged.zip'
+
+    A plain :class:`Path` lists the dot-spelled member under an
+    extra directory, but a MergedView merges all three spellings
+    into a single item that retains every original spelling and
+    value:
+
+        >>> view = MergedView(zf, 'a')
+        >>> item, other = view.iterdir()
+        >>> item.identity
+        'a/b.txt'
+        >>> item.spellings
+        ('a/b.txt', 'a\\b.txt', 'a/./b.txt')
+        >>> item.values
+        (b'forward slash', b'backslash', b'dot segment')
+
+    Globbing and opening resolve through the same identities:
+
+        >>> [item.identity for item in view.glob('*.txt')]
+        ['a/b.txt', 'a/c.txt']
+        >>> view.open('a\\b.txt').identity
+        'a/b.txt'
+        >>> view.open('./b.txt').identity
+        'a/b.txt'
+
+    The identity index is built once when the view is created and
+    is shared by derived views:
+
+        >>> (view / 'sub').at
+        'a/sub/'
+    """
+
+    def __init__(self, source, at=''):
+        self._index = (
+            source if isinstance(source, _MergedIndex) else _MergedIndex(source)
+        )
+        identity = self._index.identity(at)
+        if identity and not identity.endswith('/'):
+            identity += '/'
+        self.at = identity
+
+    def __repr__(self):
+        return f'{self.__class__.__name__}({self.root.filename!r}, {self.at!r})'
+
+    def __eq__(self, other):
+        if self.__class__ is not other.__class__:
+            return NotImplemented
+        return (self.root, self.at) == (other.root, other.at)
+
+    def __hash__(self):
+        return hash((self.root, self.at))
+
+    @property
+    def root(self):
+        return self._index.root
+
+    def joinpath(self, *other):
+        return self.__class__(self._index, posixpath.join(self.at, *other))
+
+    __truediv__ = joinpath
+
+    def _candidates(self):
+        """
+        Merged children of this directory: {identity: spellings}.
+        """
+        return self._index.buckets.get(self.at, {})
+
+    def iterdir(self):
+        """
+        List the merged items in this directory.
+        """
+        return (
+            MergedItem(self, identity, spellings)
+            for identity, spellings in self._candidates().items()
+        )
+
+    def _matcher(self, pattern):
+        """
+        Compile pattern into a match function over relative identities.
+        """
+        translated = Translator(seps='/').translate(pattern)
+        return re.compile(translated).fullmatch
+
+    def _glob_candidates(self, pattern):
+        if '/' not in pattern:
+            return self.iterdir()
+        return (
+            MergedItem(self, identity, spellings)
+            for parent, children in self._index.buckets.items()
+            if parent.startswith(self.at)
+            for identity, spellings in children.items()
+        )
+
+    def glob(self, pattern):
+        """
+        Yield the merged items whose identity, relative to this
+        directory, matches pattern.
+        """
+        if not pattern:
+            raise ValueError(f"Unacceptable pattern: {pattern!r}")
+        matches = self._matcher(pattern)
+        offset = len(self.at)
+        return (
+            item
+            for item in self._glob_candidates(pattern)
+            if matches(item.identity[offset:])
+        )
+
+    def rglob(self, pattern):
+        return self.glob(f'**/{pattern}')
+
+    def open(self, item):
+        """
+        Resolve item through this directory's identity index and
+        return the merged :class:`MergedItem`.
+
+        item may be a MergedItem, a name relative to this directory,
+        or any original spelling of the member.
+        """
+        identity = (
+            item.identity if isinstance(item, MergedItem) else self._resolve(item)
+        )
+        try:
+            spellings = self._index.buckets[self._index._parent(identity)][identity]
+        except KeyError:
+            raise FileNotFoundError(item) from None
+        if not identity.startswith(self.at):
+            raise FileNotFoundError(item)
+        return MergedItem(self, identity, spellings)
+
+    def _resolve(self, name):
+        identity = self._index.identity(name)
+        if not identity.startswith(self.at):
+            identity = self._index.identity(posixpath.join(self.at, name))
+        return identity
