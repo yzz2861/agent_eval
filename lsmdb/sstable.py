@@ -21,6 +21,7 @@ Footer (fixed size so it can be read by seeking to filesize - 40):
 import os
 import struct
 import threading
+from enum import Enum
 
 from .bloom import BloomFilter
 from .errors import CorruptionError
@@ -32,6 +33,12 @@ _FOOTER = struct.Struct("<8sQQQQ")
 FOOTER_SIZE = _FOOTER.size  # 8 + 8*4 = 40
 
 _INDEX_ENTRY = struct.Struct("<IQI")  # klen, block_offset, block_len
+
+
+class MetadataState(Enum):
+    UNVERIFIED = "unverified"
+    HEALTHY = "healthy"
+    MISMATCHED = "mismatched"
 
 
 class SSTableWriter:
@@ -175,9 +182,14 @@ class SSTableReader:
         # close() requested while _refs > 0 is deferred (sets _close_pending)
         # and executed by the last release().
         self._io_lock = threading.Lock()
+        self._metadata_lock = threading.RLock()
         self._refs = 0
         self._close_pending = False
         self._closed = False
+        self._metadata_state = MetadataState.UNVERIFIED
+        self._metadata_evidence = None
+        self._metadata_mismatches = []
+        self.block_read_count = 0
         try:
             self._read_footer()
             self._read_bloom()
@@ -263,12 +275,18 @@ class SSTableReader:
             self.index.append((key, offset, length))
         if not self.index:
             self.min_key = None
-            self.max_key = None
+            self._max_key = None
         else:
             self.min_key = self.index[0][0]
-            # max_key requires scanning the last block's last record
-            self.max_key = self._last_key_of_last_block()
+            self._max_key = None
         self.num_entries = None  # not stored; computed lazily if needed
+
+    @property
+    def max_key(self):
+        with self._metadata_lock:
+            if self._max_key is None and self.index:
+                self._max_key = self._last_key_of_last_block()
+            return self._max_key
 
     def _last_key_of_last_block(self):
         if not self.index:
@@ -286,8 +304,104 @@ class SSTableReader:
     def _read_block(self, offset, length):
         # seek+read must be atomic w.r.t. other threads sharing this fd.
         with self._io_lock:
+            self.block_read_count += 1
             self._f.seek(offset)
             return self._f.read(length)
+
+    def _mark_metadata_healthy(self):
+        with self._metadata_lock:
+            self._metadata_state = MetadataState.HEALTHY
+
+    def _mark_metadata_mismatch(self, reason, block_index=None, key=None):
+        with self._metadata_lock:
+            self._metadata_state = MetadataState.MISMATCHED
+            mismatch = {"reason": reason}
+            if block_index is not None:
+                mismatch["block_index"] = block_index
+                first_key, offset, length = self.index[block_index]
+                mismatch["block_first_key"] = first_key
+                mismatch["block_offset"] = offset
+                mismatch["block_length"] = length
+            if key is not None:
+                mismatch["key"] = key
+            self._metadata_mismatches.append(mismatch)
+
+    @property
+    def metadata_state(self):
+        with self._metadata_lock:
+            return self._metadata_state
+
+    @property
+    def block_reads(self):
+        with self._metadata_lock:
+            return self.block_read_count
+
+    @property
+    def data_block_reads(self):
+        return self.block_reads
+
+    def reset_block_read_count(self):
+        with self._metadata_lock:
+            self.block_read_count = 0
+
+    def metadata_status(self):
+        with self._metadata_lock:
+            status = {
+                "state": self._metadata_state.value,
+                "path": self.path,
+                "block_count": len(self.index),
+                "mismatches": list(self._metadata_mismatches),
+            }
+            if self._metadata_state == MetadataState.HEALTHY:
+                evidence = self._metadata_evidence
+                status["evidence"] = {
+                    "key": evidence["key"],
+                    "block_index": evidence["block_index"],
+                }
+            return status
+
+    def segment_status(self):
+        return self.metadata_status()
+
+    def _record_key_evidence(self, key, block_index, expected_block_index):
+        if block_index != expected_block_index:
+            self._mark_metadata_mismatch(
+                "sparse index selected the wrong block",
+                block_index,
+                key,
+            )
+            return
+        if key not in self.bloom:
+            self._mark_metadata_mismatch(
+                "metadata excludes a key present in data",
+                block_index,
+                key,
+            )
+            return
+        with self._metadata_lock:
+            self._metadata_evidence = {"key": key, "block_index": block_index}
+            self._metadata_state = MetadataState.HEALTHY
+
+    def _candidate_blocks(self, key):
+        block_index = self._find_block(key)
+        if block_index < 0:
+            return [0] if self.index else []
+        if block_index > 0:
+            return [block_index, block_index - 1]
+        return [block_index]
+
+    def _read_candidate_block(self, block_index, key):
+        _, offset, length = self.index[block_index]
+        block = self._read_block(offset, length)
+        pos = 0
+        n = len(block)
+        while pos < n:
+            op, seqno, block_key, value, pos = decode(block, pos)
+            if block_key == key:
+                return (seqno, op, value), block_index
+            if block_key > key:
+                break
+        return None, block_index
 
     def _find_block(self, key):
         """Binary search the sparse index for the block that could contain
@@ -307,25 +421,24 @@ class SSTableReader:
 
     def get(self, key):
         """Return (seqno, op, value) or None. Bloom-gated."""
-        if self.min_key is None:
+        if not self.index:
             return None
-        if key < self.min_key or key > self.max_key:
-            return None
-        if key not in self.bloom:
-            return None
-        bi = self._find_block(key)
-        if bi < 0:
-            return None
-        _, offset, length = self.index[bi]
-        block = self._read_block(offset, length)
-        pos = 0
-        n = len(block)
-        while pos < n:
-            op, seqno, k, value, pos = decode(block, pos)
-            if k == key:
-                return (seqno, op, value)
-            if k > key:
-                return None
+        with self._metadata_lock:
+            metadata_state = self._metadata_state
+            if metadata_state == MetadataState.HEALTHY:
+                if key not in self.bloom:
+                    return None
+                if key < self.min_key or (
+                    self._max_key is not None and key > self._max_key
+                ):
+                    return None
+
+        expected_block = self._find_block(key)
+        for bi in self._candidate_blocks(key):
+            hit, actual_block = self._read_candidate_block(bi, key)
+            if hit is not None:
+                self._record_key_evidence(key, actual_block, expected_block)
+                return hit
         return None
 
     def iter_all(self):

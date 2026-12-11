@@ -10,7 +10,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from lsmdb.bloom import BloomFilter  # noqa: E402
 from lsmdb.errors import CorruptionError  # noqa: E402
 from lsmdb.record import OP_DELETE, OP_PUT  # noqa: E402
-from lsmdb.sstable import SSTableReader, SSTableWriter  # noqa: E402
+from lsmdb.sstable import (  # noqa: E402
+    FOOTER_SIZE,
+    _FOOTER,
+    MetadataState,
+    SSTableReader,
+    SSTableWriter,
+    _INDEX_ENTRY,
+)
 
 
 def _build(path, records, block_size=4096, fp_rate=0.01):
@@ -26,6 +33,99 @@ def _build(path, records, block_size=4096, fp_rate=0.01):
 def _tmp():
     d = tempfile.mkdtemp(prefix="lsm-sst-")
     return os.path.join(d, "sst_000000.sst")
+
+
+def _1024_records():
+    return [
+        (OP_PUT, i, b"k%04d" % i, b"v%04d" % i)
+        for i in range(1024)
+    ]
+
+
+def _clear_bloom_bits(path):
+    raw = bytearray(open(path, "rb").read())
+    _, b_off, b_len, _, _ = _FOOTER.unpack_from(
+        raw, len(raw) - FOOTER_SIZE
+    )
+    raw[b_off + 20:b_off + b_len] = b"\x00" * (b_len - 20)
+    with open(path, "wb") as f:
+        f.write(raw)
+
+
+def test_healthy_metadata_keeps_zero_read_exclusion():
+    path = _tmp()
+    records = _1024_records()
+    _build(path, records, block_size=512)
+    reader = SSTableReader(path)
+    target = records[512][2]
+
+    assert reader.get(target) == (512, OP_PUT, b"v0512")
+    assert reader.metadata_state == MetadataState.HEALTHY
+    exact_check_reads = reader.block_read_count
+    assert exact_check_reads == 1
+
+    reader.reset_block_read_count()
+    assert reader.get(b"k9999-metadata-excluded") is None
+    assert reader.block_read_count == 0
+    status = reader.metadata_status()
+    assert status["state"] == "healthy"
+    assert status["evidence"]["key"] == target
+    assert status["mismatches"] == []
+    reader.close()
+
+
+def test_stale_bloom_fallback_verifies_target_with_two_blocks():
+    path = _tmp()
+    records = _1024_records()
+    _build(path, records, block_size=512)
+    _clear_bloom_bits(path)
+    reader = SSTableReader(path)
+    target = records[512][2]
+
+    assert any(k == target for _, _, k, _ in reader.scan(target, b"k0513"))
+    reader.reset_block_read_count()
+    assert reader.get(target) == (512, OP_PUT, b"v0512")
+    assert reader.block_read_count <= 2
+    assert reader.metadata_state == MetadataState.MISMATCHED
+    status = reader.metadata_status()
+    assert status["state"] == "mismatched"
+    assert status["mismatches"][0]["key"] == target
+    assert "block_index" in status["mismatches"][0]
+    reader.close()
+
+
+def test_stale_sparse_index_fallback_marks_mismatch():
+    path = _tmp()
+    records = _1024_records()
+    _build(path, records, block_size=512)
+    raw = bytearray(open(path, "rb").read())
+    _, _, _, index_off, _ = _FOOTER.unpack_from(
+        raw, len(raw) - FOOTER_SIZE
+    )
+    target = records[512][2]
+    replacement = b"k0512"
+    pos = index_off
+    for block_index in range(28):
+        klen, _, _ = _INDEX_ENTRY.unpack_from(raw, pos)
+        if block_index == 27:
+            assert klen == len(replacement)
+            raw[pos + _INDEX_ENTRY.size:pos + _INDEX_ENTRY.size + klen] = (
+                replacement
+            )
+            break
+        pos += _INDEX_ENTRY.size + klen
+    with open(path, "wb") as f:
+        f.write(raw)
+
+    reader = SSTableReader(path)
+    assert reader.get(target) == (512, OP_PUT, b"v0512")
+    assert reader.block_read_count <= 2
+    assert reader.metadata_state == MetadataState.MISMATCHED
+    status = reader.metadata_status()
+    assert status["mismatches"][0]["reason"] == (
+        "sparse index selected the wrong block"
+    )
+    reader.close()
 
 
 def test_write_read_get_all():
