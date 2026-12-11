@@ -4,7 +4,14 @@
 # This module implements an interface to work with the update sequence number change journal.
 
 import struct
+import warnings
 from .Attributes import DecodeFiletime
+
+
+class USNTruncationWarning(UserWarning):
+	"""A warning about an incomplete USN record at the end of a change journal."""
+
+	pass
 
 # Codes for reasons:
 USN_REASON_BASIC_INFO_CHANGE = 0x00008000
@@ -364,6 +371,10 @@ class USN_RECORD_V4(object):
 class ChangeJournalParser(object):
 	"""This class is used to read and parse a $UsnJrnl:$J file."""
 
+	READ_CHUNK_SIZE = 65536
+	RECORD_HEADER_SIZE = 8
+	MINIMUM_RECORD_SIZES = { 2: 62, 3: 78, 4: 80 }
+
 	file_object = None
 	"""A file object for a $UsnJrnl:$J file."""
 
@@ -375,40 +386,130 @@ class ChangeJournalParser(object):
 
 		self.file_object.seek(0, 2)
 		self.file_size = self.file_object.tell()
+
+		self._reset_reader()
+
+	def _reset_reader(self):
 		self.file_object.seek(0)
 
-	def usn_records(self):
-		"""This method yields USN records (USN_RECORD_V2_OR_V3 or USN_RECORD_V4) found in this $UsnJrnl:$J file."""
+		self._buffer = bytearray()
+		self._buffer_start = 0
+		self._position = 0
+		self._eof = False
+		self._truncation_reported = False
+		self.diagnostics = []
 
-		chunk_size = 8192
+	def _available(self):
+		return self._buffer_start + len(self._buffer) - self._position
 
-		pos = 0
-		while pos < self.file_size:
-			self.file_object.seek(pos)
-			buf = self.file_object.read(chunk_size)
+	def _read_more(self):
+		if self._eof:
+			return False
 
-			tmp_buf = buf
-			if tmp_buf.lstrip(b'\x00') == b'': # Check if this is an empty buffer (this should be fast).
-				pos += len(buf)
+		data = self.file_object.read(self.READ_CHUNK_SIZE)
+		if not data:
+			self._eof = True
+			return False
+
+		self._buffer.extend(data)
+		return True
+
+	def _compact_buffer(self):
+		consumed = self._position - self._buffer_start
+		if consumed <= 0:
+			return
+
+		del self._buffer[ : consumed]
+		self._buffer_start = self._position
+
+	def _consume(self, length):
+		self._position += length
+
+		if self._position - self._buffer_start >= self.READ_CHUNK_SIZE:
+			self._compact_buffer()
+
+	def _ensure_available(self, length):
+		while self._available() < length and self._read_more():
+			pass
+
+		return self._available() >= length
+
+	def _skip_to_next_record(self):
+		while True:
+			if self._available() == 0 and not self._read_more():
+				return False
+
+			start = self._position - self._buffer_start
+			buf = self._buffer[start: ]
+			non_zero = buf.lstrip(b'\x00')
+			if not non_zero: # This is an empty (zero-filled) buffer.
+				self._consume(len(buf))
 				continue
 
-			new_pos = pos + len(buf) - len(tmp_buf)
-			if new_pos == 0 or new_pos % 8 == 0: # USN records are aligned to 8 bytes.
-				new_pos_aligned = new_pos
-			else:
-				new_pos_aligned = new_pos - new_pos % 8
+			non_zero_offset = self._position + len(buf) - len(non_zero)
+			aligned_offset = non_zero_offset - non_zero_offset % 8 # USN records are aligned to 8 bytes.
+			if aligned_offset < self._position:
+				aligned_offset = self._position + (8 - self._position % 8) % 8
 
-			pos = new_pos_aligned
+			self._consume(aligned_offset - self._position)
+			return True
 
-			self.file_object.seek(pos)
-			buf = self.file_object.read(chunk_size)
+	def _report_truncation(self, expected_length, actual_length):
+		if self._truncation_reported:
+			return
 
+		self._truncation_reported = True
+		self.diagnostics.append({ 'offset': self._position, 'expected_length': expected_length, 'actual_length': actual_length })
+
+		warnings.warn('Truncated USN record at offset {}: expected {} bytes, got {}'.format(self._position, expected_length, actual_length), USNTruncationWarning, stacklevel = 3)
+
+	def usn_records(self, with_offsets = False):
+		"""This method yields USN records (USN_RECORD_V2_OR_V3 or USN_RECORD_V4) found in this $UsnJrnl:$J file. If with_offsets is true, then (offset, record) tuples are yielded."""
+
+		self._reset_reader()
+
+		while self._skip_to_next_record():
+			if not self._ensure_available(self.RECORD_HEADER_SIZE):
+				self._report_truncation(self.RECORD_HEADER_SIZE, self._available())
+				break
+
+			start = self._position - self._buffer_start
+			record_length, major_version, minor_version = struct.unpack('<LHH', self._buffer[start : start + self.RECORD_HEADER_SIZE])
+
+			minimum_record_size = self.MINIMUM_RECORD_SIZES.get(major_version)
+			if record_length < self.RECORD_HEADER_SIZE or record_length % 8 != 0 or minimum_record_size is None or record_length < minimum_record_size:
+				# An invalid (or missing) USN record.
+				self._consume(self.RECORD_HEADER_SIZE)
+				continue
+
+			remaining_length = self.file_size - self._position
+			if record_length > remaining_length:
+				self._report_truncation(record_length, remaining_length)
+				break
+
+			if not self._ensure_available(record_length):
+				self._report_truncation(record_length, self._available())
+				break
+
+			buf = bytes(self._buffer[start : start + record_length])
 			try:
 				usn = GetUsnRecord(buf)
 			except (ValueError, NotImplementedError):
 				# An invalid (or missing) USN record.
-				pos += 8
+				self._consume(self.RECORD_HEADER_SIZE)
 				continue
 
-			yield usn
-			pos += usn.get_record_length()
+			usn.offset = self._position
+			usn.record_offset = self._position
+
+			if with_offsets:
+				yield (self._position, usn)
+			else:
+				yield usn
+
+			self._consume(record_length)
+
+	def usn_records_with_offsets(self):
+		"""This method yields (offset, record) tuples for USN records found in this $UsnJrnl:$J file."""
+
+		return self.usn_records(with_offsets = True)
