@@ -34,6 +34,7 @@ import threading
 import logging
 import traceback
 from base64 import b64decode, b64encode
+from concurrent.futures import Future
 import weakref
 
 __version__ = '2.1.0'
@@ -59,8 +60,10 @@ except ImportError:
     from UserDict import DictMixin as DictClass
 
 try:
+    import queue
     from queue import Queue
 except ImportError:
+    import Queue as queue
     from Queue import Queue
 
 
@@ -82,6 +85,38 @@ logger = logging.getLogger(__name__)
 _REQUEST_CLOSE = '--close--'
 _REQUEST_COMMIT = '--commit--'
 _RESPONSE_NO_MORE = '--no more--'
+
+
+class WriteStatus(object):
+    ACCEPTED = 'accepted'
+    CONFIRMED = 'confirmed'
+    REJECTED = 'rejected'
+
+
+class WriteFuture(Future):
+    def __init__(self, request_id):
+        super(WriteFuture, self).__init__()
+        self.request_id = request_id
+        self.status = WriteStatus.ACCEPTED
+
+    def confirm(self):
+        if not self.done():
+            self.status = WriteStatus.CONFIRMED
+            self.set_result(None)
+
+    def reject(self, exc_info):
+        if not self.done():
+            self.status = WriteStatus.REJECTED
+            self.set_exception(exc_info[1])
+
+    def rejected(self):
+        return self.status == WriteStatus.REJECTED
+
+    def confirmed(self):
+        return self.status == WriteStatus.CONFIRMED
+
+    def __repr__(self):
+        return 'WriteFuture(%r, %r)' % (self.request_id, self.status)
 
 #
 # We work with weak references for better memory efficiency.
@@ -148,7 +183,7 @@ class SqliteDict(DictClass):
     def __init__(self, filename=None, tablename='unnamed', flag='c',
                  autocommit=False, journal_mode="DELETE", encode=encode,
                  decode=decode, encode_key=identity, decode_key=identity,
-                 timeout=5, outer_stack=True):
+                 timeout=5, outer_stack=True, max_pending_writes=16):
         """
         Initialize a thread-safe sqlite-backed dictionary. The dictionary will
         be a table `tablename` in database file `filename`. A single file (=database)
@@ -217,6 +252,8 @@ class SqliteDict(DictClass):
         self.encode_key = encode_key
         self.decode_key = decode_key
         self._outer_stack = outer_stack
+        self._max_pending_writes = max_pending_writes
+        self._next_request_id = 0
 
         logger.debug("opening Sqlite table %r in %r" % (tablename, filename))
         self.conn = self._new_conn()
@@ -237,6 +274,7 @@ class SqliteDict(DictClass):
             autocommit=self.autocommit,
             journal_mode=self.journal_mode,
             outer_stack=self._outer_stack,
+            max_pending_writes=self._max_pending_writes,
         )
 
     def __enter__(self):
@@ -310,9 +348,47 @@ class SqliteDict(DictClass):
             raise RuntimeError('Refusing to write to read-only SqliteDict')
 
         ADD_ITEM = 'REPLACE INTO "%s" (key, value) VALUES (?,?)' % self.tablename
-        self.conn.execute(ADD_ITEM, (self.encode_key(key), self.encode(value)))
+        future = self.submit_write(ADD_ITEM, (self.encode_key(key), self.encode(value)), key)
         if self.autocommit:
             self.commit()
+            future.result()
+
+    def submit_write(self, req, arg, request_id=None):
+        if request_id is None:
+            request_id = self._next_request_id
+            self._next_request_id += 1
+        return self.conn.submit_write(req, arg or tuple(), request_id)
+
+    def submit(self, key, value):
+        """Queue a write and return a future that tracks its individual result."""
+        if self.flag == 'r':
+            raise RuntimeError('Refusing to write to read-only SqliteDict')
+
+        ADD_ITEM = 'REPLACE INTO "%s" (key, value) VALUES (?,?)' % self.tablename
+        future = self.submit_write(ADD_ITEM, (self.encode_key(key), self.encode(value)), key)
+        if self.autocommit:
+            self.commit(blocking=False)
+        return future
+
+    def submit_many(self, items=(), **kwds):
+        if self.flag == 'r':
+            raise RuntimeError('Refusing to update read-only SqliteDict')
+
+        try:
+            items = items.items()
+        except AttributeError:
+            pass
+
+        UPDATE_ITEMS = 'REPLACE INTO "%s" (key, value) VALUES (?, ?)' % self.tablename
+        futures = [
+            self.submit_write(UPDATE_ITEMS, (self.encode_key(key), self.encode(value)), key)
+            for key, value in items
+        ]
+        if kwds:
+            futures.extend(self.submit_many(kwds))
+        if self.autocommit:
+            self.commit(blocking=False)
+        return futures
 
     def __delitem__(self, key):
         if self.flag == 'r':
@@ -321,9 +397,10 @@ class SqliteDict(DictClass):
         if key not in self:
             raise KeyError(key)
         DEL_ITEM = 'DELETE FROM "%s" WHERE key = ?' % self.tablename
-        self.conn.execute(DEL_ITEM, (self.encode_key(key),))
+        future = self.submit_write(DEL_ITEM, (self.encode_key(key),), key)
         if self.autocommit:
             self.commit()
+            future.result()
 
     def update(self, items=(), **kwds):
         if self.flag == 'r':
@@ -336,7 +413,8 @@ class SqliteDict(DictClass):
         items = [(self.encode_key(k), self.encode(v)) for k, v in items]
 
         UPDATE_ITEMS = 'REPLACE INTO "%s" (key, value) VALUES (?, ?)' % self.tablename
-        self.conn.executemany(UPDATE_ITEMS, items)
+        for key, value in items:
+            self.submit_write(UPDATE_ITEMS, (key, value), self.decode_key(key))
         if kwds:
             self.update(kwds)
         if self.autocommit:
@@ -352,7 +430,7 @@ class SqliteDict(DictClass):
         # avoid VACUUM, as it gives "OperationalError: database schema has changed"
         CLEAR_ALL = 'DELETE FROM "%s";' % self.tablename
         self.conn.commit()
-        self.conn.execute(CLEAR_ALL)
+        self.submit_write(CLEAR_ALL, (), 'clear')
         self.conn.commit()
 
     @staticmethod
@@ -432,16 +510,21 @@ class SqliteMultithread(threading.Thread):
     in a separate thread (in the same order they arrived).
 
     """
-    def __init__(self, filename, autocommit, journal_mode, outer_stack=True):
+    def __init__(self, filename, autocommit, journal_mode, outer_stack=True,
+                 max_pending_writes=16):
         super(SqliteMultithread, self).__init__()
+        if max_pending_writes < 1:
+            raise ValueError('max_pending_writes must be greater than zero')
         self.filename = filename
         self.autocommit = autocommit
         self.journal_mode = journal_mode
-        # use request queue of unlimited size
+        self.max_pending_writes = max_pending_writes
         self.reqs = Queue()
+        self.pending_writes = Queue(maxsize=max_pending_writes)
         self.daemon = True
         self._outer_stack = outer_stack
         self.log = logging.getLogger('sqlitedict.SqliteMultithread')
+        self._unconfirmed_writes = []
 
         #
         # Parts of this object's state get accessed from different threads, so
@@ -508,18 +591,35 @@ class SqliteMultithread(threading.Thread):
             # res_ref: a weak reference to the queue into which responses must be placed
             # outer_stack: the outer stack, for producing more informative traces in case of error
             #
-            req, arg, res_ref, outer_stack = self.reqs.get()
+            req, arg, res_ref, outer_stack, write_future = self.reqs.get()
 
             if req == _REQUEST_CLOSE:
                 assert res_ref, ('--close-- without return queue', res_ref)
                 break
             elif req == _REQUEST_COMMIT:
-                conn.commit()
+                pending_writes = self._unconfirmed_writes
+                self._unconfirmed_writes = []
+                try:
+                    conn.commit()
+                except Exception:
+                    self._unconfirmed_writes = pending_writes
+                    raise
+                for future in pending_writes:
+                    future.confirm()
                 _put(res_ref, _RESPONSE_NO_MORE)
             else:
+                if write_future is not None:
+                    queued_future = self.pending_writes.get_nowait()
+                    queued_future.task_done()
                 try:
                     cursor.execute(req, arg)
                 except Exception:
+                    if write_future is not None:
+                        if res_ref:
+                            _put(res_ref, _RESPONSE_NO_MORE)
+                        write_future.reject(sys.exc_info())
+                        continue
+
                     with self._lock:
                         self.exception = (e_type, e_value, e_tb) = sys.exc_info()
 
@@ -556,6 +656,9 @@ class SqliteMultithread(threading.Thread):
                             'SqliteDict instance to show the outer stack.'
                         )
 
+                if write_future is not None:
+                    self._unconfirmed_writes.append(write_future)
+
                 if res_ref:
                     for rec in cursor:
                         if _put(res_ref, rec) == _PUT_REFERENT_DESTROYED:
@@ -569,7 +672,15 @@ class SqliteMultithread(threading.Thread):
                     _put(res_ref, _RESPONSE_NO_MORE)
 
                 if self.autocommit:
-                    conn.commit()
+                    pending_writes = self._unconfirmed_writes
+                    self._unconfirmed_writes = []
+                    try:
+                        conn.commit()
+                    except Exception:
+                        self._unconfirmed_writes = pending_writes
+                        raise
+                    for future in pending_writes:
+                        future.confirm()
 
         self.log.debug('received: %s, send: --no more--', req)
         conn.close()
@@ -632,7 +743,23 @@ class SqliteMultithread(threading.Thread):
         if res:
             res_ref = weakref.ref(res)
 
-        self.reqs.put((req, arg or tuple(), res_ref, stack))
+        self._put_request((req, arg or tuple(), res_ref, stack, None))
+
+    def submit_write(self, req, arg, request_id):
+        self.check_raise_error()
+        write_future = WriteFuture(request_id)
+        while True:
+            try:
+                self.pending_writes.put(write_future, timeout=0.1)
+                break
+            except queue.Full:
+                if not self.is_alive():
+                    raise RuntimeError('background database thread is no longer running')
+        self._put_request((req, arg, None, None, write_future))
+        return write_future
+
+    def _put_request(self, request):
+        self.reqs.put(request)
 
     def executemany(self, req, items):
         for item in items:
@@ -681,7 +808,10 @@ class SqliteMultithread(threading.Thread):
             # can't process the request. Instead, push the close command to the requests
             # queue directly. If run() is still alive, it will exit gracefully. If not,
             # then there's nothing we can do anyway.
-            self.reqs.put((_REQUEST_CLOSE, None, weakref.ref(Queue()), None))
+            try:
+                self._put_request((_REQUEST_CLOSE, None, weakref.ref(Queue()), None, None))
+            except RuntimeError:
+                pass
         else:
             # we abuse 'select' to "iter" over a "--close--" statement so that we
             # can confirm the completion of close before joining the thread and
