@@ -218,6 +218,16 @@ class GPT(object):
 
 		return results
 
+	def inspect_dual_tables(self, **kwargs):
+		"""Inspect and compare the primary and backup GPT tables."""
+		return inspect_gpt_image(
+			self.volume_object,
+			sector_size=self.sector_size,
+			**kwargs,
+		)
+
+	read_dual_gpt_tables = inspect_dual_tables
+
 class MBR(object):
 	"""This class is used to work with a DOS (MBR) partition table."""
 
@@ -344,3 +354,22 @@ class MBR(object):
 					break
 
 		return results
+
+
+from .dual_gpt import (  # noqa: E402
+	DEFAULT_READ_LIMIT_BYTES as DEFAULT_READ_LIMIT_BYTES,
+	MAX_ENTRY_COUNT as MAX_ENTRY_COUNT,
+	PARTITION_ENTRY_SIZE as PARTITION_ENTRY_SIZE,
+	TableInspection as TableInspection,
+	compare_tables as compare_tables,
+	inspect_gpt_image as inspect_gpt_image,
+	inspect_partition_tables as inspect_partition_tables,
+	reconcile_gpt_tables as reconcile_gpt_tables,
+	check_dual_gpt_tables as check_dual_gpt_tables,
+)
+
+
+if __name__ == "__main__":
+	from .dual_gpt import main
+
+	raise SystemExit(main())
