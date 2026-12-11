@@ -5,6 +5,8 @@ import pytest
 import random
 import threading
 import sys
+import shutil
+import tempfile
 import pysyncobj.pickle as pickle
 import pysyncobj.dns_resolver as dns_resolver
 import platform
@@ -17,6 +19,8 @@ import struct
 import logging
 from pysyncobj import SyncObj, SyncObjConf, replicated, FAIL_REASON, _COMMAND_TYPE, \
     createJournal, HAS_CRYPTO, replicated_sync, SyncObjException, SyncObjConsumer, _RAFT_STATE
+from pysyncobj.journal import JournalCorruptionError, ResizableFile, FIRST_RECORD_OFFSET, \
+    LAST_RECORD_OFFSET_OFFSET, TAIL_BOUNDARY_VERIFY_LIMIT
 from pysyncobj.syncobj_admin import executeAdminCommand
 from pysyncobj.batteries import ReplCounter, ReplList, ReplDict, ReplSet, ReplLockManager, ReplQueue, ReplPriorityQueue
 from pysyncobj.node import TCPNode
@@ -1247,6 +1251,155 @@ def test_journalTest2():
     journal._destroy()
     removeFiles(journalFiles)
     removeFiles([e + '.meta' for e in journalFiles])
+
+
+def _buildTailBoundaryJournal(journalPath, corruptPenultimate=False):
+    recordCount = 256
+    payloadSize = 128
+    journal = createJournal(journalPath)
+    command = b'r' * (payloadSize - 16)
+    for idx in range(1, recordCount + 1):
+        journal.add(command, idx, 0)
+    journal._destroy()
+
+    corruptionOffset = None
+    if corruptPenultimate:
+        with open(journalPath, 'r+b') as journalFile:
+            journalFile.seek(LAST_RECORD_OFFSET_OFFSET)
+            lastOffset = struct.unpack('<I', journalFile.read(4))[0]
+            recordStarts = []
+            recordSizes = []
+            offset = FIRST_RECORD_OFFSET
+            while offset < lastOffset:
+                journalFile.seek(offset)
+                recordSize = struct.unpack('<I', journalFile.read(4))[0]
+                recordStarts.append(offset)
+                recordSizes.append(recordSize)
+                offset += recordSize + 8
+
+            penultimateIndex = recordCount - 2
+            assert len(recordStarts) == recordCount
+            assert recordSizes[penultimateIndex] == payloadSize
+            corruptionOffset = recordStarts[penultimateIndex] + 4 + payloadSize
+            journalFile.seek(corruptionOffset)
+            assert struct.unpack('<I', journalFile.read(4))[0] == payloadSize
+            journalFile.seek(corruptionOffset)
+            journalFile.write(struct.pack('<I', payloadSize - 8))
+    return corruptionOffset
+
+
+def _assertTailTruncationScenario(corruptPenultimate):
+    temporaryDir = tempfile.mkdtemp(prefix='pysyncobj-tail-boundary-')
+    journalPath = os.path.join(temporaryDir, 'journal.bin')
+    keepCount = 254
+    try:
+        corruptionOffset = _buildTailBoundaryJournal(journalPath, corruptPenultimate)
+        journal = createJournal(journalPath)
+        assert len(journal) == 256
+        assert journal[0][1] == 1
+        assert journal[-1][1] == 256
+
+        if corruptPenultimate:
+            issues = journal.getIntegrityIssues()
+            assert len(issues) == 1
+            assert issues[0].record_index == 254
+            assert issues[0].offset == corruptionOffset
+            assert issues[0].expected_length == 128
+            assert issues[0].actual_length == 120
+            with pytest.raises(JournalCorruptionError) as excInfo:
+                journal.verifyIntegrity()
+            assert excInfo.value.offset == corruptionOffset
+        else:
+            assert journal.getIntegrityIssues() == []
+
+        readSizes = []
+        originalRead = ResizableFile.read
+
+        def countingRead(self, offset, size):
+            readSizes.append(size)
+            return originalRead(self, offset, size)
+
+        ResizableFile.read = countingRead
+        try:
+            journal.deleteEntriesFrom(keepCount)
+        finally:
+            ResizableFile.read = originalRead
+
+        assert sum(readSizes) <= TAIL_BOUNDARY_VERIFY_LIMIT
+        assert all(readSize <= TAIL_BOUNDARY_VERIFY_LIMIT for readSize in readSizes)
+        assert len(journal) == keepCount
+        assert journal[-1][1] == keepCount
+        tailIssues = journal.getLastTailIssues()
+        if corruptPenultimate:
+            assert len(tailIssues) == 1
+            assert tailIssues[0].record_index == 254
+            assert tailIssues[0].offset == corruptionOffset
+        else:
+            assert tailIssues == []
+        journal._destroy()
+
+        reopened = createJournal(journalPath)
+        try:
+            assert len(reopened) == keepCount
+            assert reopened[-1][1] == keepCount
+            assert [entry[1] for entry in reopened] == list(range(1, keepCount + 1))
+            assert all(entry[0] == b'r' * (128 - 16) for entry in reopened)
+            assert reopened.getIntegrityIssues() == []
+        finally:
+            reopened._destroy()
+    finally:
+        shutil.rmtree(temporaryDir, ignore_errors=True)
+
+
+def test_journalTailTruncationBoundaryAgreement():
+    _assertTailTruncationScenario(False)
+    _assertTailTruncationScenario(True)
+
+
+def test_journalTruncationBoundaryFailureDoesNotPublishIndex():
+    temporaryDir = tempfile.mkdtemp(prefix='pysyncobj-tail-corrupt-')
+    journalPath = os.path.join(temporaryDir, 'journal.bin')
+    try:
+        journal = createJournal(journalPath)
+        for idx in range(1, 5):
+            journal.add(b'x' * 100, idx, 0)
+        journal._destroy()
+
+        with open(journalPath, 'r+b') as journalFile:
+            journalFile.seek(LAST_RECORD_OFFSET_OFFSET)
+            oldLastOffset = struct.unpack('<I', journalFile.read(4))[0]
+            journalFile.seek(FIRST_RECORD_OFFSET)
+            firstSize = struct.unpack('<I', journalFile.read(4))[0]
+            secondRecordStart = FIRST_RECORD_OFFSET + firstSize + 8
+            journalFile.seek(secondRecordStart)
+            secondSize = struct.unpack('<I', journalFile.read(4))[0]
+            corruptTrailingOffset = secondRecordStart + 4 + secondSize
+            journalFile.seek(corruptTrailingOffset)
+            assert struct.unpack('<I', journalFile.read(4))[0] == secondSize
+            journalFile.seek(corruptTrailingOffset)
+            journalFile.write(struct.pack('<I', secondSize + 1))
+
+        journal = createJournal(journalPath)
+        assert len(journal) == 4
+        assert len(journal.getIntegrityIssues()) == 1
+        with pytest.raises(JournalCorruptionError):
+            journal.deleteEntriesFrom(2)
+        assert len(journal) == 4
+        journal._destroy()
+
+        with open(journalPath, 'rb') as journalFile:
+            journalFile.seek(LAST_RECORD_OFFSET_OFFSET)
+            headerOffset = struct.unpack('<I', journalFile.read(4))[0]
+        assert headerOffset == oldLastOffset
+
+        reopened = createJournal(journalPath)
+        try:
+            assert len(reopened) == 4
+            assert reopened[-1][1] == 4
+        finally:
+            reopened._destroy()
+    finally:
+        shutil.rmtree(temporaryDir, ignore_errors=True)
 
 
 def test_journalKeepsCurrentTermAndVote():
