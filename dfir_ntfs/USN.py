@@ -361,6 +361,113 @@ class USN_RECORD_V4(object):
 	def __str__(self):
 		return 'USN_RECORD_V4, version: {}.{}, record length: {}'.format(self.get_major_version(), self.get_minor_version(), self.get_record_length())
 
+class ReassembledUsnV4Event(object):
+	"""This class is used to represent a change event (file range changes) reassembled from one or more USN_RECORD_V4 records."""
+
+	__slots__ = ('file_reference_number', 'usn', 'reason', 'source_info', 'extents', 'extents_expected', 'record_count', 'closed', 'close_usn', 'truncated')
+
+	STATUS_COMPLETE = 'complete'
+	STATUS_INCOMPLETE = 'incomplete'
+
+	def __init__(self, first_record):
+		self.file_reference_number = first_record.get_file_reference_number()
+		self.usn = first_record.get_usn()
+		self.reason = first_record.get_reason()
+		self.source_info = first_record.get_source_info()
+		self.extents = []
+		self.extents_expected = first_record.get_number_of_extents() + first_record.get_remaining_extents()
+		self.record_count = 0
+		self.closed = False
+		self.close_usn = None
+		self.truncated = False
+
+	@property
+	def is_complete(self):
+		"""Check if this event is complete (all expected extents were reassembled and no truncation was seen)."""
+
+		return (not self.truncated) and len(self.extents) == self.extents_expected
+
+	@property
+	def status(self):
+		"""Get and return the status of this event: either 'complete' or 'incomplete'."""
+
+		if self.is_complete:
+			return self.STATUS_COMPLETE
+
+		return self.STATUS_INCOMPLETE
+
+	def _absorb(self, record):
+		"""Absorb extents and metadata from a USN_RECORD_V4 record belonging to this event."""
+
+		number_of_extents_declared = record.get_number_of_extents()
+		number_of_extents_seen = 0
+
+		for extent in record.extents():
+			self.extents.append(extent)
+			number_of_extents_seen += 1
+
+		if number_of_extents_seen < number_of_extents_declared: # This record is truncated.
+			self.truncated = True
+
+		reason = record.get_reason()
+		self.reason |= reason
+
+		if reason & USN_REASON_CLOSE > 0: # Preserve the association with the closing record.
+			self.closed = True
+			self.close_usn = record.get_usn()
+
+		self.record_count += 1
+
+	def __str__(self):
+		return 'ReassembledUsnV4Event, file reference number: {}, USN: {}, extents: {}/{}, status: {}'.format(self.file_reference_number, self.usn, len(self.extents), self.extents_expected, self.status)
+
+def reassemble_usn_v4_events(usn_records):
+	"""This generator reassembles change events (file range changes) that were split across multiple USN_RECORD_V4 records.
+
+	Records belonging to the same event share the same file reference number and the same USN, and they appear in
+	journal order. The first record of an event announces the total number of extents (its own extents plus the
+	remaining ones), so the full list of ranges and their order can be restored per file and per event boundary.
+
+	ReassembledUsnV4Event objects are yielded in journal order. Events that are sealed before the input ends are
+	yielded as usual (with the 'complete' status). If a continuation record is missing or truncated (for example,
+	when the tail of the input is damaged), the affected event is yielded with the 'incomplete' status instead of
+	being mistaken for a valid record.
+
+	Only a constant amount of state is kept, so this generator is suitable for large journals.
+	"""
+
+	pending_event = None
+	pending_key = None
+
+	for record in usn_records:
+		if not isinstance(record, USN_RECORD_V4):
+			continue
+
+		key = (record.get_file_reference_number(), record.get_usn())
+
+		if pending_event is not None and key != pending_key:
+			# The continuation record(s) for the pending event are missing.
+			pending_event.truncated = True
+			yield pending_event
+			pending_event = None
+			pending_key = None
+
+		if pending_event is None:
+			pending_event = ReassembledUsnV4Event(record)
+			pending_key = key
+
+		pending_event._absorb(record)
+
+		if len(pending_event.extents) >= pending_event.extents_expected:
+			yield pending_event
+			pending_event = None
+			pending_key = None
+
+	if pending_event is not None:
+		# The input ends before this event is complete.
+		pending_event.truncated = True
+		yield pending_event
+
 class ChangeJournalParser(object):
 	"""This class is used to read and parse a $UsnJrnl:$J file."""
 
