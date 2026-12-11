@@ -620,5 +620,120 @@ class TestReadingFunctionsC(Abstract.TestReadingFunctions):
     index_order = 'C'
 
 
+class TestDataSegmentBoundaries(unittest.TestCase):
+    @staticmethod
+    def _header(sizes, dtype='short', encoding='raw'):
+        endian = '\nendian: little' if encoding == 'raw' and dtype != 'uint8' else ''
+        return (f'NRRD0005\ntype: {dtype}\ndimension: {len(sizes)}\nsizes: {" ".join(map(str, sizes))}\n'
+                f'encoding: {encoding}{endian}\n\n').encode('ascii')
+
+    def _read_from_memory(self, payload):
+        fh = io.BytesIO(payload)
+        header = nrrd.read_header(fh)
+        data = nrrd.read_data(header, fh)
+        return data, fh.tell(), fh.read()
+
+    def _read_from_file(self, payload):
+        with TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'data.nrrd')
+            with open(path, 'wb') as fh:
+                fh.write(payload)
+            with open(path, 'rb') as fh:
+                header = nrrd.read_header(fh)
+                data = nrrd.read_data(header, fh)
+                return data, fh.tell(), fh.read(), path
+
+    def test_raw_file_and_memory_read_the_same_segment(self):
+        header = self._header([6])
+        values = np.arange(6, dtype='<i2')
+        payload = header + values.tobytes() + b'\xde\xad'
+        expected_position = len(header) + values.nbytes
+
+        for source, read in [('memory', self._read_from_memory), ('file', self._read_from_file)]:
+            with self.subTest(source=source):
+                data, position, suffix = read(payload)[:3]
+                np.testing.assert_array_equal(data, values)
+                self.assertEqual(position, expected_position)
+                self.assertEqual(suffix, b'\xde\xad')
+
+    def test_read_path_does_not_count_trailing_bytes_as_values(self):
+        with TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'data.nrrd')
+            values = np.arange(6, dtype='<i2')
+            with open(path, 'wb') as fh:
+                fh.write(self._header([6]) + values.tobytes() + b'\xde\xad')
+
+            data, _ = nrrd.read(path)
+            np.testing.assert_array_equal(data, values)
+
+    def test_strict_reports_trailing_suffix_without_consuming_it(self):
+        payload = self._header([6]) + np.arange(6, dtype='<i2').tobytes() + b'\xde\xad'
+        fh = io.BytesIO(payload)
+        header = nrrd.read_header(fh)
+        position = fh.tell() + 12
+
+        with self.assertRaisesRegex(nrrd.NRRDError, 'trailing bytes.*2 suffix'):
+            nrrd.read_data(header, fh, strict=True)
+
+        self.assertEqual(fh.tell(), position)
+        self.assertEqual(fh.read(), b'\xde\xad')
+
+    def test_truncated_data_raises_for_file_and_memory(self):
+        payload = self._header([6]) + np.arange(5, dtype='<i2').tobytes()
+        for source, read in [('memory', self._read_from_memory), ('file', self._read_from_file)]:
+            with self.subTest(source=source):
+                with self.assertRaisesRegex(nrrd.NRRDError, '6-5=1'):
+                    read(payload)
+
+    def test_compressed_stream_leaves_following_object(self):
+        values = np.arange(8, dtype=np.uint8)
+        for encoding, compress in [('gzip', gzip.compress), ('bzip2', bz2.compress)]:
+            with self.subTest(encoding=encoding):
+                payload = self._header([8], dtype='uint8', encoding=encoding) + compress(values.tobytes()) + b'NEXT'
+                for source, read in [('memory', self._read_from_memory), ('file', self._read_from_file)]:
+                    with self.subTest(source=source):
+                        data, _, suffix = read(payload)[:3]
+                        np.testing.assert_array_equal(data, values)
+                        self.assertEqual(suffix, b'NEXT')
+
+    def test_large_file_suffix_is_not_read(self):
+        with TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'large.nrrd')
+            header = self._header([6])
+            values = np.arange(6, dtype='<i2')
+
+            with open(path, 'wb') as fh:
+                fh.write(header + values.tobytes() + b'ZZ')
+                fh.truncate(64 * 1024 * 1024)
+
+            with open(path, 'rb') as fh:
+                header = nrrd.read_header(fh)
+                data_start = fh.tell()
+                data_end = data_start + values.nbytes
+                data = nrrd.read_data(header, fh)
+                np.testing.assert_array_equal(data, values)
+                self.assertEqual(fh.tell(), data_end)
+                self.assertEqual(fh.read(2), b'ZZ')
+
+                fh.seek(data_start)
+                with self.assertRaisesRegex(nrrd.NRRDError, 'suffix'):
+                    nrrd.read_data(header, fh, strict=True)
+                self.assertEqual(fh.tell(), data_end)
+
+    def test_index_orders_are_consistent(self):
+        values = np.arange(1, 7, dtype='<i2').reshape((2, 3), order='F')
+        payload = self._header([2, 3]) + values.tobytes(order='F')
+        results = {}
+        for index_order in ['F', 'C']:
+            fh = io.BytesIO(payload)
+            header = nrrd.read_header(fh)
+            results[index_order] = nrrd.read_data(header, fh, index_order=index_order)
+
+        self.assertEqual(results['F'].shape, (2, 3))
+        np.testing.assert_array_equal(results['F'], values)
+        self.assertEqual(results['C'].shape, (3, 2))
+        np.testing.assert_array_equal(results['C'], values.T)
+
+
 if __name__ == '__main__':
     unittest.main()

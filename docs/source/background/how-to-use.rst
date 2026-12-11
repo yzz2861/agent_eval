@@ -13,6 +13,10 @@ The :meth:`read` and :meth:`read_header` methods accept an optional parameter :o
 
 The :meth:`read_data` will typically be called in conjunction with :meth:`read_header` because header information is required in order to read the data. The function returns a :class:`numpy.ndarray` of the data saved in the given NRRD file.
 
+The reader only consumes the bytes belonging to the data segment, regardless of whether the input is a filename, a file object, or an in-memory stream. This makes it possible to read a NRRD object that is embedded in a larger stream without consuming the object that follows it. After :meth:`read_data` returns, a seekable stream is positioned immediately after the data segment, and any trailing bytes remain available to the caller. A detached data file follows the same convention: only the declared number of values is read.
+
+If trailing bytes should be rejected instead of ignored, pass :obj:`strict=True` to :meth:`read` or :meth:`read_data`. Strict mode reports the size of the trailing suffix without reading or consuming it.
+
 Some NRRD files, while prohibited by specification, may contain duplicated header fields causing an exception to be raised. Changing :data:`nrrd.reader.ALLOW_DUPLICATE_FIELD` to :obj:`True` will show a warning instead of an error while trying to read the file.
 
 Writing NRRD files
