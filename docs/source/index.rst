@@ -83,6 +83,7 @@ Contents
    background/datatypes
    background/fields
    background/index-ordering
+   background/boundary-reading
 
 .. toctree::
    :maxdepth: 1

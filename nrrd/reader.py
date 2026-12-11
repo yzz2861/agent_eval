@@ -6,9 +6,11 @@ import shlex
 import warnings
 import zlib
 from collections import OrderedDict
-from typing import IO, Any, AnyStr, Iterable, Tuple
+from dataclasses import dataclass, field
+from typing import IO, Any, AnyStr, Iterable, Optional, Tuple, Union
 
 import nrrd
+from nrrd.errors import NRRDError, NRRDTrailingSuffixError, NRRDTruncatedDataError
 from nrrd.parsers import *
 from nrrd.types import IndexOrder, NRRDFieldMap, NRRDFieldType, NRRDHeader
 
@@ -17,6 +19,178 @@ from nrrd.types import IndexOrder, NRRDFieldMap, NRRDFieldType, NRRDHeader
 # Chunk size is set to be large at 1GB to improve performance. If issues arise decompressing larger files, try to reduce
 # this value
 _READ_CHUNKSIZE: int = 2 ** 32
+
+
+@dataclass(frozen=True)
+class ValueBoundary:
+    """Confirmed numeric boundary for one declared NRRD data payload."""
+
+    expected_count: int
+    complete_count: int
+    itemsize: int
+    expected_bytes: int
+    actual_bytes: int
+    partial_bytes: int
+    missing_bytes: int
+
+    @property
+    def complete_bytes(self) -> int:
+        return self.complete_count * self.itemsize
+
+    @property
+    def missing_count(self) -> int:
+        if self.itemsize <= 0:
+            return 0
+        return (self.missing_bytes + self.itemsize - 1) // self.itemsize
+
+    @property
+    def is_complete(self) -> bool:
+        return (self.missing_bytes == 0 and self.partial_bytes == 0
+                and self.complete_count == self.expected_count)
+
+
+@dataclass(eq=False)
+class BoundaryReadResult:
+    """Array plus confirmed byte and numeric boundaries for one NRRD segment."""
+
+    data: Any
+    header: NRRDHeader
+    value_boundary: ValueBoundary
+    data_offset: Optional[int] = None
+    end_offset: Optional[int] = None
+    suffix_offset: Optional[int] = None
+    suffix_size: Optional[int] = None
+    index_order: IndexOrder = 'F'
+    mode: str = 'embedded'
+    status: str = 'complete'
+    suffix: Optional[bytes] = None
+    suffix_preview: Optional[bytes] = None
+    source_kind: str = 'stream'
+    stream: Any = field(default=None, repr=False, compare=False)
+
+    def __iter__(self):
+        return iter((self.data, self.header))
+
+    def __getitem__(self, index: int) -> Any:
+        if index == 0:
+            return self.data
+        if index == 1:
+            return self.header
+        if isinstance(index, str):
+            try:
+                return getattr(self, index)
+            except AttributeError as exc:
+                raise KeyError(index) from exc
+        raise IndexError('BoundaryReadResult supports indices 0 and 1 or field names')
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except (KeyError, IndexError):
+            return default
+
+    @property
+    def array(self) -> Any:
+        return self.data
+
+    @property
+    def boundary(self) -> ValueBoundary:
+        return self.value_boundary
+
+    @property
+    def start(self) -> Optional[int]:
+        return self.data_offset
+
+    @property
+    def end(self) -> Optional[int]:
+        return self.end_offset
+
+    @property
+    def end_position(self) -> Optional[int]:
+        return self.end_offset
+
+    @property
+    def confirmed_end(self) -> Optional[int]:
+        return self.end_offset
+
+    @property
+    def remaining_suffix(self) -> Optional[bytes]:
+        return self.suffix
+
+    @property
+    def remaining(self) -> Optional[bytes]:
+        return self.suffix
+
+    @property
+    def trailing_bytes(self) -> Optional[int]:
+        return self.suffix_size
+
+    @property
+    def suffix_length(self) -> Optional[int]:
+        return self.suffix_size
+
+    @property
+    def remaining_size(self) -> Optional[int]:
+        return self.suffix_size
+
+    @property
+    def shortfall_bytes(self) -> int:
+        return self.value_boundary.missing_bytes
+
+    def read_suffix(self, size: Optional[int] = None) -> bytes:
+        """Read the unread suffix from the retained caller-owned stream."""
+        if self.stream is None:
+            if self.suffix is not None and size is None:
+                return self.suffix
+            raise NRRDError('No readable stream is retained for this result')
+        if size is None:
+            return self.stream.read()
+        return self.stream.read(size)
+
+
+def _stream_tell(fh: Optional[IO[AnyStr]]) -> Optional[int]:
+    tell = getattr(fh, 'tell', None)
+    return tell() if callable(tell) else None
+
+
+def _measure_suffix_size(fh: IO[AnyStr], current_offset: Optional[int]) -> Optional[int]:
+    if current_offset is None or not hasattr(fh, 'seek'):
+        return None
+    try:
+        current = _stream_tell(fh)
+        end = fh.seek(0, os.SEEK_END)
+        if current is not None:
+            fh.seek(current)
+        if isinstance(end, int) and current is not None:
+            return max(0, end - current)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _peek_suffix(fh: IO[AnyStr], result: BoundaryReadResult, max_bytes: int) -> Optional[bytes]:
+    if result.suffix is not None:
+        return result.suffix[:max_bytes]
+    if result.end_offset is None or not hasattr(fh, 'seek'):
+        return None
+    current = _stream_tell(fh)
+    try:
+        fh.seek(result.end_offset)
+        limit = max_bytes
+        if result.suffix_size is not None:
+            limit = min(limit, result.suffix_size)
+        return fh.read(limit)
+    finally:
+        if current is not None:
+            fh.seek(current)
+
+
+def _suffix_message(result: BoundaryReadResult) -> str:
+    return (
+        f'Unexpected {result.suffix_size} trailing byte(s) after the NRRD data ending at offset '
+        f'{result.end_offset}; suffix starts at offset {result.suffix_offset}. Use read_embedded '
+        'for a stream containing another object, or remove the suffix for a strict single-file read.'
+    )
 
 _NRRD_REQUIRED_FIELDS = ['dimension', 'type', 'encoding', 'sizes']
 
@@ -307,7 +481,8 @@ def read_header(file: Union[str, Iterable[AnyStr]], custom_field_map: Optional[N
 
 
 def read_data(header: NRRDHeader, fh: Optional[IO] = None, filename: Optional[str] = None,
-              index_order: IndexOrder = 'F') -> npt.NDArray:
+              index_order: IndexOrder = 'F', return_boundary: bool = False
+              ) -> Union[npt.NDArray, Tuple[npt.NDArray, BoundaryReadResult]]:
     """Read data from file into :class:`numpy.ndarray`
 
     The two parameters :obj:`fh` and :obj:`filename` are optional depending on the parameters but it never hurts to
@@ -330,6 +505,9 @@ def read_data(header: NRRDHeader, fh: Optional[IO] = None, filename: Optional[st
         Specifies the index order of the resulting data array. Either 'C' (C-order) where the dimensions are ordered
         from slowest-varying to fastest-varying (e.g. (z, y, x)), or 'F' (Fortran-order) where the dimensions are
         ordered from fastest-varying to slowest-varying (e.g. (x, y, z)).
+    return_boundary : bool, optional
+        If True, return a tuple of data and BoundaryReadResult with confirmed payload offsets, suffix size, and
+        numeric completeness. The default remains returning only the array.
 
     Returns
     -------
@@ -345,9 +523,9 @@ def read_data(header: NRRDHeader, fh: Optional[IO] = None, filename: Optional[st
         raise NRRDError('Invalid index order')
 
     # Check that the required fields are in the header
-    for field in _NRRD_REQUIRED_FIELDS:
-        if field not in header:
-            raise NRRDError(f'Header is missing required field: {field}')
+    for required_field in _NRRD_REQUIRED_FIELDS:
+        if required_field not in header:
+            raise NRRDError(f'Header is missing required field: {required_field}')
 
     if header['dimension'] != len(header['sizes']):
         raise NRRDError(f'Number of elements in sizes does not match dimension. Dimension: {header["dimension"]}, '
@@ -358,6 +536,10 @@ def read_data(header: NRRDHeader, fh: Optional[IO] = None, filename: Optional[st
 
     # Determine the data type from the header
     dtype = _determine_datatype(header)
+    raw_boundary: Optional[ValueBoundary] = None
+    data_offset: Optional[int] = None
+    end_offset: Optional[int] = None
+    suffix_size: Optional[int] = None
 
     # Determine the byte skip, line skip and the data file
     # These all can be written with or without the space according to the NRRD spec, so we check them both
@@ -413,11 +595,31 @@ def read_data(header: NRRDHeader, fh: Optional[IO] = None, filename: Optional[st
         fh.seek(byte_skip, os.SEEK_END if byte_skip < 0 else os.SEEK_CUR)
 
     if header['encoding'] == 'raw':
-        if isinstance(fh, io.BytesIO):
-            raw_data = bytearray(fh.read(total_data_points * dtype.itemsize))
-            data = np.frombuffer(raw_data, dtype)
-        else:
-            data = np.fromfile(fh, dtype)
+        expected_data_bytes = int(total_data_points) * dtype.itemsize
+        data_offset = _stream_tell(fh)
+        raw_data = fh.read(expected_data_bytes)
+        if len(raw_data) > expected_data_bytes:
+            raw_data = raw_data[:expected_data_bytes]
+
+        actual_data_bytes = len(raw_data)
+        complete_bytes = (actual_data_bytes // dtype.itemsize) * dtype.itemsize
+        partial_bytes = actual_data_bytes - complete_bytes
+        raw_boundary = ValueBoundary(
+            expected_count=int(total_data_points),
+            complete_count=complete_bytes // dtype.itemsize,
+            itemsize=dtype.itemsize,
+            expected_bytes=expected_data_bytes,
+            actual_bytes=actual_data_bytes,
+            partial_bytes=partial_bytes,
+            missing_bytes=max(0, expected_data_bytes - actual_data_bytes),
+        )
+
+        # Decode only complete elements. A partial trailing element is reported by ValueBoundary instead of
+        # being silently omitted or interpreted as another declared value.
+        raw_array_bytes = raw_data[:complete_bytes] if partial_bytes else raw_data
+        data = np.frombuffer(bytearray(raw_array_bytes), dtype)
+        end_offset = _stream_tell(fh)
+        suffix_size = _measure_suffix_size(fh, end_offset)
     elif header['encoding'] in ['ASCII', 'ascii', 'text', 'txt']:
         if isinstance(fh, io.BytesIO):
             data = np.fromstring(fh.read(), dtype, sep=' ')
@@ -477,8 +679,21 @@ def read_data(header: NRRDHeader, fh: Optional[IO] = None, filename: Optional[st
         fh.close()
 
     if total_data_points != data.size:
-        raise NRRDError(f'Size of the data does not equal the product of all the dimensions: '
-                        f'{total_data_points}-{data.size}={total_data_points - data.size}')
+        size_message = (
+            'Size of the data does not equal the product of all the dimensions: '
+            f'{total_data_points}-{data.size}={total_data_points - data.size}'
+        )
+        if raw_boundary is not None and not raw_boundary.is_complete:
+            error = NRRDTruncatedDataError(
+                size_message + '; '
+                f'declared payload is {raw_boundary.expected_bytes} bytes but {raw_boundary.actual_bytes} '
+                f'bytes were available ({raw_boundary.complete_count} complete values and '
+                f'{raw_boundary.partial_bytes} partial byte(s))'
+            )
+            error.value_boundary = raw_boundary
+            error.boundary = raw_boundary
+            raise error
+        raise NRRDError(size_message)
 
     # In the NRRD header, the fields are specified in Fortran order, i.e, the first index is the one that changes
     # fastest and last index changes slowest. This needs to be taken into consideration since numpy uses C-order
@@ -491,11 +706,41 @@ def read_data(header: NRRDHeader, fh: Optional[IO] = None, filename: Optional[st
     if index_order == 'F':
         data = data.T
 
+    if return_boundary:
+        if raw_boundary is None:
+            expected_data_bytes = int(total_data_points) * dtype.itemsize
+            value_boundary = ValueBoundary(
+                expected_count=int(total_data_points),
+                complete_count=int(data.size),
+                itemsize=dtype.itemsize,
+                expected_bytes=expected_data_bytes,
+                actual_bytes=int(data.nbytes),
+                partial_bytes=0,
+                missing_bytes=max(0, expected_data_bytes - int(data.nbytes)),
+            )
+        else:
+            value_boundary = raw_boundary
+
+        boundary = BoundaryReadResult(
+            data=data,
+            header=header,
+            value_boundary=value_boundary,
+            data_offset=data_offset,
+            end_offset=end_offset,
+            suffix_offset=end_offset,
+            suffix_size=suffix_size,
+            index_order=index_order,
+            mode='reader',
+        )
+        return data, boundary
+
     return data
 
 
-def read(filename: str, custom_field_map: Optional[NRRDFieldMap] = None, index_order: IndexOrder = 'F') \
-        -> Tuple[npt.NDArray, NRRDHeader]:
+def read(filename: str, custom_field_map: Optional[NRRDFieldMap] = None, index_order: IndexOrder = 'F',
+         strict: bool = False, return_boundary: bool = False
+         ) -> Union[Tuple[npt.NDArray, NRRDHeader],
+                     Tuple[npt.NDArray, NRRDHeader, BoundaryReadResult]]:
     """Read a NRRD file and return the header and data
 
     See :ref:`background/how-to-use:reading nrrd files` for more information on reading NRRD files.
@@ -516,6 +761,11 @@ def read(filename: str, custom_field_map: Optional[NRRDFieldMap] = None, index_o
         Specifies the index order of the resulting data array. Either 'C' (C-order) where the dimensions are ordered
         from slowest-varying to fastest-varying (e.g. (z, y, x)), or 'F' (Fortran-order) where the dimensions are
         ordered from fastest-varying to slowest-varying (e.g. (x, y, z)).
+    strict : bool, optional
+        If True, raise NRRDTrailingSuffixError when the declared raw segment ends before the physical source end.
+        The diagnostic carries the suffix range and a bounded preview without reading the complete suffix.
+    return_boundary : bool, optional
+        If True, return a third BoundaryReadResult with offsets and suffix evidence.
 
     Returns
     -------
@@ -531,6 +781,142 @@ def read(filename: str, custom_field_map: Optional[NRRDFieldMap] = None, index_o
 
     with open(filename, 'rb') as fh:
         header = read_header(fh, custom_field_map)
-        data = read_data(header, fh, filename, index_order)
+        data, boundary = read_data(header, fh, filename, index_order, return_boundary=True)
+        if strict and boundary.suffix_size:
+            boundary.suffix_preview = _peek_suffix(fh, boundary, 64)
+            raise NRRDTrailingSuffixError(_suffix_message(boundary), boundary)
 
+    if return_boundary:
+        return data, header, boundary
     return data, header
+
+
+def _open_boundary_source(
+        source: Union[str, os.PathLike, bytes, bytearray, memoryview, IO[AnyStr]]
+) -> Tuple[IO[AnyStr], bool, Optional[str], str]:
+    if isinstance(source, (str, os.PathLike)):
+        path = os.fspath(source)
+        return open(path, 'rb'), True, path, 'file'
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return io.BytesIO(bytes(source)), True, None, 'memory'
+    if hasattr(source, 'read'):
+        name = getattr(source, 'name', None)
+        filename = name if isinstance(name, str) else None
+        return source, False, filename, 'stream'
+    raise TypeError('source must be a filename, path-like object, bytes-like object, or binary file object')
+
+
+def read_boundary(
+        source: Union[str, os.PathLike, bytes, bytearray, memoryview, IO[AnyStr]],
+        *,
+        custom_field_map: Optional[NRRDFieldMap] = None,
+        index_order: IndexOrder = 'F',
+        mode: str = 'embedded',
+        read_suffix: Union[bool, int, None] = False,
+        preview_suffix: int = 0
+) -> BoundaryReadResult:
+    """Read one NRRD segment with one bounded convention for files and memory.
+
+    The declared data length is always the read limit. Bytes after the confirmed data end are reported through
+    suffix_offset and suffix_size; they are never decoded as additional array values. By default the suffix bytes
+    are not read. Set read_suffix=True to read all suffix bytes or to a non-negative integer to read a bounded
+    prefix. Set preview_suffix to read a small diagnostic prefix while restoring the stream position.
+    """
+    if mode not in ('embedded', 'single', 'strict'):
+        raise NRRDError('Invalid boundary mode')
+
+    fh, owns_stream, filename, source_kind = _open_boundary_source(source)
+    try:
+        header = read_header(fh, custom_field_map)
+        data, result = read_data(header, fh, filename, index_order, return_boundary=True)
+        result.mode = mode
+        result.source_kind = source_kind
+        if not owns_stream:
+            result.stream = fh
+
+        if read_suffix is True:
+            result.suffix = fh.read()
+        elif isinstance(read_suffix, int) and not isinstance(read_suffix, bool):
+            if read_suffix < 0:
+                raise ValueError('read_suffix must be a non-negative integer, True, False, or None')
+            result.suffix = fh.read(read_suffix)
+        elif read_suffix is not False and read_suffix is not None:
+            raise TypeError('read_suffix must be a bool, non-negative integer, or None')
+
+        if preview_suffix and result.suffix_size:
+            result.suffix_preview = _peek_suffix(fh, result, int(preview_suffix))
+
+        result.status = 'suffix_present' if result.suffix_size else 'complete'
+        return result
+    finally:
+        if owns_stream:
+            fh.close()
+
+
+def read_embedded(
+        source: Union[str, os.PathLike, bytes, bytearray, memoryview, IO[AnyStr]],
+        *,
+        custom_field_map: Optional[NRRDFieldMap] = None,
+        index_order: IndexOrder = 'F',
+        read_suffix: Union[bool, int, None] = False,
+        preview_suffix: int = 0
+) -> BoundaryReadResult:
+    """Read one NRRD object from a standalone file or before another stream object.
+
+    The reader stops at the declared payload end. For a caller-owned binary stream, the position remains at that
+    confirmed end unless read_suffix explicitly requests suffix bytes. A following object is neither parsed nor
+    consumed by this entry point.
+    """
+    result = read_boundary(
+        source,
+        custom_field_map=custom_field_map,
+        index_order=index_order,
+        mode='embedded',
+        read_suffix=read_suffix,
+        preview_suffix=preview_suffix,
+    )
+    result.status = 'embedded_confirmed' if result.value_boundary.is_complete else 'truncated'
+    return result
+
+
+def read_strict(
+        source: Union[str, os.PathLike, bytes, bytearray, memoryview, IO[AnyStr]],
+        *,
+        custom_field_map: Optional[NRRDFieldMap] = None,
+        index_order: IndexOrder = 'F',
+        read_suffix: Union[bool, int, None] = False,
+        preview_bytes: int = 64,
+        on_trailing: str = 'raise'
+) -> BoundaryReadResult:
+    """Read one standalone NRRD object and account for every trailing byte.
+
+    A trailing suffix raises NRRDTrailingSuffixError by default. The exception's result contains the array,
+    confirmed end offset, suffix range, and a bounded preview. Use on_trailing='report' to receive the result
+    instead of raising.
+    """
+    if on_trailing not in ('raise', 'report'):
+        raise NRRDError("on_trailing must be 'raise' or 'report'")
+
+    result = read_boundary(
+        source,
+        custom_field_map=custom_field_map,
+        index_order=index_order,
+        mode='strict',
+        read_suffix=read_suffix,
+        preview_suffix=preview_bytes,
+    )
+
+    if result.suffix_size:
+        result.status = 'trailing'
+        if on_trailing == 'raise':
+            raise NRRDTrailingSuffixError(_suffix_message(result), result)
+    else:
+        result.status = 'complete'
+
+    return result
+
+
+read_segment = read_boundary
+read_embedded_segment = read_embedded
+read_single = read_strict
+read_single_file = read_strict

@@ -1,9 +1,27 @@
 from typing_extensions import Literal
 
 from nrrd._version import __version__
+from nrrd.errors import (
+    NRRDBoundaryError,
+    NRRDTrailingSuffixError,
+    NRRDTruncatedDataError,
+)
 from nrrd.formatters import *
 from nrrd.parsers import *
-from nrrd.reader import read, read_data, read_header
+from nrrd.reader import (
+    BoundaryReadResult,
+    ValueBoundary,
+    read,
+    read_boundary,
+    read_data,
+    read_embedded,
+    read_embedded_segment,
+    read_header,
+    read_segment,
+    read_single,
+    read_single_file,
+    read_strict,
+)
 from nrrd.types import NRRDFieldMap, NRRDFieldType, NRRDHeader
 from nrrd.writer import write
 
@@ -38,7 +56,11 @@ Example:
     [array([1.5, 0. , 0. ]), array([0. , 1.5, 0. ]), array([0., 0., 1.]), None]
 """
 
-__all__ = ['read', 'read_data', 'read_header', 'write', 'format_number_list', 'format_number', 'format_matrix',
+__all__ = ['read', 'read_data', 'read_header', 'read_boundary', 'read_embedded',
+           'read_embedded_segment', 'read_strict', 'read_single', 'read_single_file',
+           'read_segment', 'BoundaryReadResult', 'ValueBoundary',
+           'NRRDBoundaryError', 'NRRDTruncatedDataError', 'NRRDTrailingSuffixError',
+           'write', 'format_number_list', 'format_number', 'format_matrix',
            'format_optional_matrix', 'format_optional_vector', 'format_vector', 'format_vector_list',
            'format_optional_vector_list', 'parse_matrix', 'parse_number_auto_dtype', 'parse_number_list',
            'parse_optional_matrix',
