@@ -7,9 +7,7 @@
 #
 # pylint: disable=protected-access,too-few-public-methods
 
-import struct
-
-from typing import List
+from typing import List, Union
 
 FMT_CFHEADER = "<4sxxxxIxxxxIxxxxBBHHHHH"
 FMT_CFHEADER_RESERVE = "<HBB"
@@ -27,27 +25,33 @@ def _chunkify(arr: bytes, size: int) -> List[memoryview]:
     return arrs
 
 
-def _checksum_compute(buf: bytes, seed: int = 0) -> int:
-    """Compute the MS cabinet checksum"""
-    csum: int = seed
-    n_words = len(buf) // 4
+def _xor_little_endian_words(buf: Union[bytes, memoryview]) -> int:
+    """XOR all 32-bit little-endian words in a length-multiple-of-4 buffer."""
+    value = int.from_bytes(buf, "little")
+    length = len(buf)
 
-    # process complete 4-byte words in chunks to minimise struct calls
-    chunk_sz = 256
-    pos = 0
-    while pos + chunk_sz <= n_words:
-        words = struct.unpack_from(f"<{chunk_sz}I", buf, pos << 2)
-        for ul in words:
-            csum ^= ul
-        pos += chunk_sz
-    if pos < n_words:
-        rest = n_words - pos
-        words = struct.unpack_from(f"<{rest}I", buf, pos << 2)
-        for ul in words:
-            csum ^= ul
+    # Fold adjacent word lanes with big-integer XOR operations.  Splits are
+    # always rounded down to a 4-byte boundary so 32-bit lane alignment is
+    # preserved; the work runs in C and avoids one Python integer per word.
+    while length > 4:
+        split = (length // 2 // 4) * 4
+        if split == 0:
+            break
+        shift = split * 8
+        value = (value & ((1 << shift) - 1)) ^ (value >> shift)
+        length -= split
+    return value & 0xFFFFFFFF
+
+
+def _checksum_compute(buf: Union[bytes, memoryview], seed: int = 0) -> int:
+    """Compute the MS cabinet checksum."""
+    complete_bytes = (len(buf) // 4) * 4
+    csum: int = seed
+    if complete_bytes:
+        csum ^= _xor_little_endian_words(buf[:complete_bytes])
 
     # tail: 1–3 bytes (spec quirk)
-    tail = n_words << 2
+    tail = complete_bytes
     left = len(buf) - tail
     if left == 3:
         csum ^= (buf[tail] << 16) | (buf[tail + 1] << 8) | buf[tail + 2]
@@ -55,4 +59,4 @@ def _checksum_compute(buf: bytes, seed: int = 0) -> int:
         csum ^= (buf[tail] << 8) | buf[tail + 1]
     elif left == 1:
         csum ^= buf[tail]
-    return csum
+    return csum & 0xFFFFFFFF
