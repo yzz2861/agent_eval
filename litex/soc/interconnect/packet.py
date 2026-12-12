@@ -106,11 +106,67 @@ class Dispatcher(LiteXModule):
 
 # Header -------------------------------------------------------------------------------------------
 
-class HeaderField:
-    def __init__(self, byte=0, offset=0, width=1):
+class HeaderFieldFragment:
+    def __init__(self, byte=0, offset=0, width=1, direction="lsb", bit_offset=None):
+        if bit_offset is not None:
+            if not isinstance(bit_offset, int) or isinstance(bit_offset, bool) or bit_offset < 0:
+                raise ValueError("HeaderFieldFragment bit_offset must be a non-negative integer.")
+            byte, offset = divmod(bit_offset, 8)
+        if not isinstance(width, int) or isinstance(width, bool) or width <= 0:
+            raise ValueError("HeaderFieldFragment width must be a positive integer.")
+        if not isinstance(byte, int) or byte < 0 or not isinstance(offset, int) or offset < 0:
+            raise ValueError("HeaderFieldFragment byte and offset must be non-negative integers.")
         self.byte   = byte
         self.offset = offset
         self.width  = width
+        self.bit_offset = byte*8 + offset
+        direction = direction.lower() if isinstance(direction, str) else direction
+        if direction in ("lsb", "low", "lower", 0):
+            direction = "lsb"
+        elif direction in ("msb", "high", "upper", 1):
+            direction = "msb"
+        else:
+            raise ValueError("HeaderFieldFragment direction must be 'lsb' or 'msb'.")
+        self.direction = direction
+
+HeaderFieldPart = HeaderFieldFragment
+HeaderFieldSlice = HeaderFieldFragment
+
+
+class HeaderField:
+    def __init__(self, byte=0, offset=0, width=None, fragments=None, parts=None):
+        if fragments is None and parts is not None:
+            fragments = parts
+        if fragments is None:
+            if width is None:
+                width = 1
+            if not isinstance(width, int) or isinstance(width, bool) or width <= 0:
+                raise ValueError("HeaderField width must be a positive integer.")
+            fragment       = HeaderFieldFragment(byte, offset, width)
+            self.fragments = [fragment]
+            self.width     = width
+            self.byte      = byte
+            self.offset    = offset
+            return
+
+        normalized_fragments = []
+        for fragment in fragments:
+            if isinstance(fragment, HeaderFieldFragment):
+                normalized_fragments.append(fragment)
+            elif isinstance(fragment, (tuple, list)) and len(fragment) in (3, 4, 5):
+                normalized_fragments.append(HeaderFieldFragment(*fragment))
+            else:
+                raise ValueError("HeaderField fragments must be HeaderFieldFragment descriptions.")
+
+        fragment_width = sum(fragment.width for fragment in normalized_fragments)
+        if width is not None and (not isinstance(width, int) or isinstance(width, bool) or width <= 0):
+            raise ValueError("HeaderField width must cover all fragments.")
+        if width is None:
+            width = fragment_width
+        self.fragments = normalized_fragments
+        self.width     = width
+        self.byte      = normalized_fragments[0].byte
+        self.offset    = normalized_fragments[0].offset
 
 
 class Header:
@@ -118,6 +174,52 @@ class Header:
         self.fields = fields
         self.length = length
         self.swap_field_bytes = swap_field_bytes
+        self._validate_fields()
+
+    def _validate_fields(self):
+        if not isinstance(self.length, int) or isinstance(self.length, bool) or self.length <= 0:
+            raise ValueError("Header length must be a positive integer.")
+        header_width = self.length*8
+        placements   = []
+        for name, field in self.fields.items():
+            if not isinstance(field, HeaderField):
+                raise ValueError(f"Invalid HeaderField for {name}.")
+            if field.width <= 0:
+                raise ValueError(f"Invalid HeaderField width for {name}.")
+
+            lsb_used = 0
+            msb_used = 0
+            source_intervals = []
+            for fragment in field.fragments:
+                if fragment.width <= 0:
+                    raise ValueError(f"Invalid fragment width for {name}.")
+                start = fragment.byte*8 + fragment.offset
+                end   = start + fragment.width
+                if start < 0 or end > header_width:
+                    raise ValueError(f"Header fragment for {name} extends outside header.")
+
+                if fragment.direction == "lsb":
+                    source_offset = lsb_used
+                    lsb_used += fragment.width
+                else:
+                    source_offset = field.width - msb_used - fragment.width
+                    msb_used += fragment.width
+
+                source_interval = (source_offset, source_offset + fragment.width)
+                if source_offset < 0 or any(
+                        previous_end > source_interval[0] and source_interval[1] > previous_start
+                        for previous_start, previous_end in source_intervals):
+                    raise ValueError(f"Overlapping field fragments for {name}.")
+                source_intervals.append(source_interval)
+                placements.append((start, end, name))
+
+            if lsb_used + msb_used != field.width or lsb_used > field.width or msb_used > field.width:
+                raise ValueError(f"Field fragments for {name} do not exactly cover field.")
+
+        for index, (start, end, name) in enumerate(placements):
+            if any(previous_end > start and end > previous_start
+                    for previous_start, previous_end, _ in placements[:index]):
+                raise ValueError(f"Overlapping header fragment placement for {name}.")
 
     def get_layout(self):
         layout = []
@@ -139,24 +241,78 @@ class Header:
     def encode(self, obj, signal, shift=0):
         r = []
         for k, v in sorted(self.fields.items()):
-            start = shift*8 + v.byte*8 + v.offset
-            end = start + v.width
             field = self.get_field(obj, k, v.width)
-            if self.swap_field_bytes:
-                field = reverse_bytes(field)
-            r.append(signal[start:end].eq(field))
+
+            if k.endswith(("_lsb", "_msb")):
+                fragment = v.fragments[0]
+                start    = shift*8 + fragment.byte*8 + fragment.offset
+                end      = start + fragment.width
+                if self.swap_field_bytes:
+                    field = reverse_bytes(field[:fragment.width])
+                r.append(signal[start:end].eq(field))
+                continue
+
+            if len(v.fragments) == 1:
+                fragment = v.fragments[0]
+                start    = shift*8 + fragment.byte*8 + fragment.offset
+                end      = start + fragment.width
+                if self.swap_field_bytes:
+                    field = reverse_bytes(field)
+                r.append(signal[start:end].eq(field))
+                continue
+
+            lsb_used = 0
+            msb_used = 0
+            for fragment in v.fragments:
+                start = shift*8 + fragment.byte*8 + fragment.offset
+                end   = start + fragment.width
+                if fragment.direction == "lsb":
+                    source_start = lsb_used
+                    lsb_used += fragment.width
+                else:
+                    source_start = v.width - msb_used - fragment.width
+                    msb_used += fragment.width
+                value = field[source_start:source_start + fragment.width]
+                if self.swap_field_bytes:
+                    value = reverse_bytes(value)
+                r.append(signal[start:end].eq(value))
         return r
 
     def decode(self, signal, obj, shift=0):
         r = []
         for k, v in sorted(self.fields.items()):
-            start = shift*8 + v.byte*8 + v.offset
-            end = start + v.width
             field = self.get_field(obj, k, v.width)
-            if self.swap_field_bytes:
+
+            if k.endswith(("_lsb", "_msb")):
+                fragment = v.fragments[0]
+                start    = shift*8 + fragment.byte*8 + fragment.offset
+                end      = start + fragment.width
                 r.append(field.eq(reverse_bytes(signal[start:end])))
-            else:
-                r.append(field.eq(signal[start:end]))
+                continue
+
+            if len(v.fragments) == 1:
+                fragment = v.fragments[0]
+                start    = shift*8 + fragment.byte*8 + fragment.offset
+                end      = start + fragment.width
+                decoded  = reverse_bytes(signal[start:end]) if self.swap_field_bytes else signal[start:end]
+                r.append(field.eq(decoded))
+                continue
+
+            lsb_used = 0
+            msb_used = 0
+            pieces   = []
+            for fragment in v.fragments:
+                start = shift*8 + fragment.byte*8 + fragment.offset
+                end   = start + fragment.width
+                value = reverse_bytes(signal[start:end]) if self.swap_field_bytes else signal[start:end]
+                if fragment.direction == "lsb":
+                    source_start = lsb_used
+                    lsb_used += fragment.width
+                else:
+                    source_start = v.width - msb_used - fragment.width
+                    msb_used += fragment.width
+                pieces.append((source_start, value))
+            r.append(field.eq(Cat(value for _, value in sorted(pieces))))
         return r
 
 # Packetizer ---------------------------------------------------------------------------------------

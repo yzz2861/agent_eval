@@ -48,6 +48,191 @@ class Packet:
 
 
 class TestPacket(unittest.TestCase):
+    def test_header_unequal_fragments_roundtrip_with_reserved_bit(self):
+        header = Header(
+            fields={"value": HeaderField(width=15, fragments=[
+                HeaderFieldFragment(byte=0, offset=2, width=6,  direction="lsb"),
+                HeaderFieldFragment(byte=1, offset=3, width=9,  direction="msb"),
+            ])},
+            length=3,
+            swap_field_bytes=False,
+        )
+
+        class Encoder(Module):
+            def __init__(self):
+                self.input  = Record([("value", 15)])
+                self.header = Signal(24, reset=1 | (1 << 20))
+                self.comb += header.encode(self.input, self.header)
+
+        class Decoder(Module):
+            def __init__(self):
+                self.header = Signal(24)
+                self.output = Record(header.get_layout())
+                self.comb += header.decode(self.header, self)
+
+        class ParallelCodec(Module):
+            def __init__(self):
+                self.encoders = [Encoder() for _ in range(128)]
+                self.decoders = [Decoder() for _ in range(128)]
+                self.submodules += self.encoders + self.decoders
+                for encoder, decoder in zip(self.encoders, self.decoders):
+                    self.comb += decoder.header.eq(encoder.header)
+
+        dut = ParallelCodec()
+        self.assertEqual(dut.get_fragment().sync, {})
+        for codec in dut.encoders + dut.decoders:
+            self.assertEqual(codec.get_fragment().sync, {})
+
+        def stimulus():
+            for index, encoder in enumerate(dut.encoders):
+                value = index | ((index ^ 0x7f) << 7)
+                yield encoder.input.value.eq(value)
+            yield
+
+        observations = []
+        def checker():
+            yield
+            for index, (encoder, decoder) in enumerate(zip(dut.encoders, dut.decoders)):
+                value      = index | ((index ^ 0x7f) << 7)
+                raw_header = yield encoder.header
+                decoded    = yield decoder.output.value
+                observations.append((value, raw_header, decoded))
+
+        run_simulation(dut, [stimulus(), checker()])
+        self.assertEqual(len(observations), 128)
+        for value, raw_header, decoded in observations:
+            self.assertEqual(raw_header & 1, 1)
+            self.assertEqual((raw_header >> 2) & 0x3f, value & 0x3f)
+            self.assertEqual((raw_header >> 11) & 0x1ff, value >> 6)
+            self.assertEqual((raw_header >> 20) & 1, 1)
+            self.assertEqual(decoded, value)
+
+    def test_header_fixed_fragment_positions_and_lengths(self):
+        header = Header(
+            fields={"value": HeaderField(width=15, fragments=[
+                HeaderFieldFragment(byte=0, offset=2, width=6,  direction="lsb"),
+                HeaderFieldFragment(byte=1, offset=3, width=9,  direction="msb"),
+            ])},
+            length=3,
+            swap_field_bytes=False,
+        )
+
+        class Encoder(Module):
+            def __init__(self):
+                self.input  = Record([("value", 15)])
+                self.header = Signal(24, reset=1 << 20)
+                self.comb += header.encode(self.input, self.header)
+
+        class Decoder(Module):
+            def __init__(self):
+                self.header = Signal(24)
+                self.output = Record(header.get_layout())
+                self.comb += header.decode(self.header, self)
+
+        dut = Encoder()
+        observations = {}
+        self.assertEqual(len(dut.input.value), 15)
+        self.assertEqual([fragment.width for fragment in header.fields["value"].fragments], [6, 9])
+        self.assertEqual([(fragment.byte, fragment.offset) for fragment in header.fields["value"].fragments],
+            [(0, 2), (1, 3)])
+        def stimulus():
+            yield dut.input.value.eq((0x3f << 9) | 0)
+            yield
+            observations["header"] = yield dut.header
+
+        run_simulation(dut, stimulus())
+        raw_header = observations["header"]
+        self.assertEqual((raw_header >> 2) & 0x3f, 0)
+        self.assertEqual((raw_header >> 11) & 0x1ff, 0x1f8)
+        self.assertEqual((raw_header >> 20) & 1, 1)
+
+        decoded = {}
+        def decode_stimulus():
+            yield decoder.header.eq(raw_header)
+            yield
+            decoded["value"] = yield decoder.output.value
+
+        run_simulation(decoder, decode_stimulus())
+        self.assertEqual(decoded["value"], 0x3f << 9)
+
+    def test_header_unequal_fragments_swap_roundtrip(self):
+        header = Header(
+            fields={"value": HeaderField(width=15, fragments=[
+                HeaderFieldFragment(byte=0, offset=2, width=6,  direction="lsb"),
+                HeaderFieldFragment(byte=1, offset=3, width=9,  direction="msb"),
+            ])},
+            length=3,
+            swap_field_bytes=True,
+        )
+
+        class Codec(Module):
+            def __init__(self):
+                self.input  = Record([("value", 15)])
+                self.header = Signal(24)
+                self.output = Record(header.get_layout())
+                self.comb += header.encode(self.input, self.header)
+                self.comb += header.decode(self.header, self)
+
+        dut = Codec()
+        observations = {}
+        def stimulus():
+            yield dut.input.value.eq(0x7bff)
+            yield
+            observations["value"] = yield dut.output.value
+
+        run_simulation(dut, stimulus())
+        self.assertEqual(observations["value"], 0x7bff)
+
+    def test_header_fragment_validation(self):
+        def make_header(fragments, length=3):
+            return Header(
+                fields={"value": HeaderField(width=15, fragments=fragments)},
+                length=length,
+                swap_field_bytes=False,
+            )
+
+        bit_offset_header = Header({"value": HeaderField(width=15, fragments=[
+            HeaderFieldFragment(bit_offset=2,  width=6, direction="lsb"),
+            HeaderFieldFragment(bit_offset=11, width=9, direction="msb"),
+        ])}, 3, swap_field_bytes=False)
+        bit_offset_fragments = bit_offset_header.fields["value"].fragments
+        self.assertEqual(
+            [(fragment.byte, fragment.offset) for fragment in bit_offset_fragments],
+            [(0, 2), (1, 3)])
+        tuple_fragments = HeaderField(width=15, fragments=[
+            (0, 2, 6, "lsb", 2),
+            (1, 3, 9, "msb", 11),
+        ]).fragments
+        self.assertEqual(
+            [(fragment.byte, fragment.offset) for fragment in tuple_fragments],
+            [(0, 2), (1, 3)])
+
+        with self.assertRaisesRegex(ValueError, "cover field"):
+            make_header([
+                HeaderFieldFragment(0, 2, 6, "lsb"),
+                HeaderFieldFragment(1, 3, 8, "msb"),
+            ])
+        with self.assertRaisesRegex(ValueError, "cover field"):
+            Header({"value": HeaderField(width=16, fragments=[
+                HeaderFieldFragment(0, 2, 6, "lsb"),
+                HeaderFieldFragment(1, 3, 9, "msb"),
+            ])}, 3, swap_field_bytes=False)
+        with self.assertRaisesRegex(ValueError, "Overlapping field fragments"):
+            make_header([
+                HeaderFieldFragment(0, 0, 8, "lsb"),
+                HeaderFieldFragment(1, 0, 9, "msb"),
+            ])
+        with self.assertRaisesRegex(ValueError, "extends outside header"):
+            make_header([
+                HeaderFieldFragment(0, 2, 6, "lsb"),
+                HeaderFieldFragment(2, 3, 9, "msb"),
+            ])
+        with self.assertRaisesRegex(ValueError, "Overlapping header fragment placement"):
+            Header({
+                "first":  HeaderField(0, 0, 4),
+                "second": HeaderField(0, 2, 4),
+            }, 1, swap_field_bytes=False)
+
     def test_header_get_field_width_mismatch(self):
         header = Header(
             fields={"field_8b": HeaderField(0, 0, 16)},
@@ -67,6 +252,8 @@ class TestPacket(unittest.TestCase):
             length=3,
             swap_field_bytes=False,
         )
+        self.assertEqual(header.fields["field_16b"].byte, 1)
+        self.assertEqual(header.fields["field_16b"].offset, 0)
 
         class EncodedHeader(Module):
             def __init__(self):
