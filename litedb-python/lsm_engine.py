@@ -66,7 +66,7 @@ class LSMEngine(StorageEngine):
     # Compact Level-0 when it has this many SSTables
     L0_COMPACTION_THRESHOLD = 4
 
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str, secondary_index: bool = True):
         self.data_dir = data_dir
         os.makedirs(data_dir, exist_ok=True)
 
@@ -88,12 +88,15 @@ class LSMEngine(StorageEngine):
         # SSTable sequence counter (for unique filenames)
         self._sst_sequence = 0
 
-        # Secondary value index (value -> primary keys); rebuilt from data after recovery
-        self._value_index = SecondaryIndex()
+        # Secondary value index (value -> primary keys); rebuilt from data after recovery.
+        # Consumers that never query by value (e.g. the MVCC shard store) can opt out so
+        # recovery stays O(WAL) instead of decoding every record on disk.
+        self._value_index = SecondaryIndex() if secondary_index else None
 
         # Recover from WAL and load existing SSTables
         self._recover()
-        self._rebuild_index()
+        if self._value_index is not None:
+            self._rebuild_index()
 
         print(f"[LSM] Engine started at {data_dir!r}")
         print(f"[LSM] MemTable: {self._memtable}")
@@ -111,11 +114,13 @@ class LSMEngine(StorageEngine):
         2. MemTable insert (fast)
         3. Trigger flush if MemTable is full
         """
-        old = self.get(key)  # prior value, to maintain the secondary index
+        # prior value, only needed to maintain the secondary index
+        old = self.get(key) if self._value_index is not None else None
         with self._lock:
             self._wal.append("SET", key, value)
             self._memtable.set(key, value)
-            self._value_index.update(key, old, value)
+            if self._value_index is not None:
+                self._value_index.update(key, old, value)
 
         # Check if flush needed (outside main lock to reduce contention)
         if self._memtable.should_flush():
@@ -125,11 +130,11 @@ class LSMEngine(StorageEngine):
         """
         Delete a key by writing a tombstone.
         """
-        old = self.get(key)
+        old = self.get(key) if self._value_index is not None else None
         with self._lock:
             self._wal.append("DELETE", key)
             self._memtable.delete(key)
-            if old is not None:
+            if old is not None and self._value_index is not None:
                 self._value_index.remove(key, old)
 
         if self._memtable.should_flush():
@@ -151,14 +156,15 @@ class LSMEngine(StorageEngine):
                     self._wal.append("SET", op.key, op.value)
             self._wal.append("COMMIT", "")
             for op in ops:
-                old = self.get(op.key)
+                old = self.get(op.key) if self._value_index is not None else None
                 if op.is_delete:
                     self._memtable.delete(op.key)
-                    if old is not None:
+                    if old is not None and self._value_index is not None:
                         self._value_index.remove(op.key, old)
                 else:
                     self._memtable.set(op.key, op.value)
-                    self._value_index.update(op.key, old, op.value)
+                    if self._value_index is not None:
+                        self._value_index.update(op.key, old, op.value)
         if self._memtable.should_flush():
             self._flush_memtable()
 
@@ -469,10 +475,12 @@ class LSMEngine(StorageEngine):
         return "lsm"
 
     def supports_secondary_index(self) -> bool:
-        return True
+        return self._value_index is not None
 
     def find_by_value_range(self, low_value: str, high_value: str) -> list[str]:
         """Reverse lookup via the secondary index: primary keys with value in [low, high]."""
+        if self._value_index is None:
+            raise NotImplementedError(f"Engine {self.name()!r} has no secondary index")
         return self._value_index.keys_in_value_range(low_value, high_value)
 
     def _rebuild_index(self) -> None:
@@ -490,7 +498,7 @@ class LSMEngine(StorageEngine):
                 "l1_sstables": len(self._levels[1]),
                 "l0_entries": sum(s.entry_count for s in self._levels[0]),
                 "l1_entries": sum(s.entry_count for s in self._levels[1]),
-                "index_entries": self._value_index.size(),
+                "index_entries": self._value_index.size() if self._value_index is not None else 0,
             }
 
     def __repr__(self) -> str:

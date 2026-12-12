@@ -30,16 +30,30 @@ from storage_engine import WriteOp
 # prepared writes and the conflict information. This is the Percolator / CockroachDB intent model.
 _INTENT_PREFIX = "\x00__intent__\x00"
 
+# Internal replicated meta records (sort below user keys, which start with printable chars, and
+# above the intent prefix). The commit watermark is the highest commit timestamp ever applied —
+# including commits that wrote NO versions (empty write sets, empty 2PC commits). Persisting it as
+# a replicated key, atomically with each commit's batch, means recovery reads ONE record instead of
+# decoding every historical version, and a restart can never move the watermark backwards.
+_META_PREFIX = "\x00__meta__\x00"
+_WATERMARK_KEY = _META_PREFIX + "commit_watermark"
+
+
+def _is_internal_key(key: str) -> bool:
+    return key.startswith("\x00")
+
 
 class ShardStore:
     def __init__(self, data_dir: str):
-        self.engine = LSMEngine(data_dir)
+        # no value-queries against shard data — skip the secondary index so replica recovery
+        # doesn't decode every historical version just to rebuild an index nothing queries
+        self.engine = LSMEngine(data_dir, secondary_index=False)
         self._lock = threading.Lock()
         # txn_id -> (commit_ts, writes_list) for prepared-but-not-resolved 2PC intents, rebuilt from
         # the replicated intent keys on restart (so a recovered replica knows what's locked).
         self._intents: dict[str, tuple[int, list]] = {}
         self._recover_intents()
-        self._last_ts = self._recover_max_ts()
+        self._last_ts = self._recover_watermark()
 
     @staticmethod
     def _intent_key(txn_id: str) -> str:
@@ -50,10 +64,16 @@ class ShardStore:
             rec = json.loads(v)
             self._intents[k[len(_INTENT_PREFIX):]] = (rec["commit_ts"], rec["writes"])
 
+    def _recover_watermark(self) -> int:
+        raw = self.engine.get(_WATERMARK_KEY)
+        if raw is not None:
+            return int(raw)
+        return self._recover_max_ts()  # legacy data dir with no persisted watermark record
+
     def _recover_max_ts(self) -> int:
         mx = 0
         for k, _v in self.engine.scan("", _HI_CHAR):
-            if k.startswith(_INTENT_PREFIX):
+            if _is_internal_key(k):
                 continue
             ts = _ts_from_version_key(k)
             if ts > mx:
@@ -87,13 +107,12 @@ class ShardStore:
                 self.engine.delete(self._intent_key(txn_id))  # idempotent
                 return
             commit_ts, writes = staged
+            watermark = self._bump_watermark(commit_ts)
             ops = [WriteOp.put(_version_key(k, commit_ts), TOMBSTONE if v is None else v)
                    for k, v in writes]
             ops.append(WriteOp.delete(self._intent_key(txn_id)))
+            ops.append(WriteOp.put(_WATERMARK_KEY, str(watermark)))
             self.engine.write_batch(ops)
-            with self._lock:
-                if commit_ts > self._last_ts:
-                    self._last_ts = commit_ts
             return
         if op == "abort":
             with self._lock:
@@ -102,13 +121,21 @@ class ShardStore:
             return
 
         ts = command["ts"]
+        watermark = self._bump_watermark(ts)
         ops = [WriteOp.put(_version_key(k, ts), TOMBSTONE if v is None else v)
                for k, v in command["writes"]]
-        if ops:
-            self.engine.write_batch(ops)
+        # the watermark record rides along in the same atomic batch, so even a commit with an
+        # empty write set leaves a durable trace and survives restart
+        ops.append(WriteOp.put(_WATERMARK_KEY, str(watermark)))
+        self.engine.write_batch(ops)
+
+    def _bump_watermark(self, ts: int) -> int:
+        """Advance the in-memory commit watermark to at least ts and return the new value.
+        Monotonic — a restart or a stale command can never move it backwards."""
         with self._lock:
             if ts > self._last_ts:
                 self._last_ts = ts
+            return self._last_ts
 
     def snapshot_ts(self) -> int:
         with self._lock:
@@ -138,6 +165,8 @@ class ShardStore:
         cur = None
         resolved = False
         for k, v in self.engine.scan(lo_user, hi_user + _HI_CHAR):
+            if _is_internal_key(k):
+                continue  # replicated intent / watermark records are not user versions
             uk = _user_key_from_version_key(k)
             ts = _ts_from_version_key(k)
             if uk != cur:
