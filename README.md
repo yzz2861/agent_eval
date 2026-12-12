@@ -81,6 +81,11 @@ used as the RLE marker bit: marker `0` is a raw sample, marker `1` repeats the
 previous sample by the encoded count. The driver expands RLE captures back to
 normal `DumpData`, so dump/export users see logical samples.
 
+Encoded words pass through a small elastic buffer before the storage. A short
+storage pause (for example, a few cycles every burst) then delays the words
+instead of dropping them, while the probes keep being sampled at the full
+scope rate.
+
 Compression depends on signal activity:
 - No repeated samples: no word-count compression; this is the worst case.
 - A run of `N` identical samples stores as:

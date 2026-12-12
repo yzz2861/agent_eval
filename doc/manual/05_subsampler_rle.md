@@ -85,7 +85,14 @@ held in the pending register, is stored on the next cycle.](rle_fsm.svg)
 
 RUN stores at most one word per cycle. The pending value never waits longer than one cycle: a run
 grows only on cycles that store nothing, so the register is free again when the next run ends. No
-sample is dropped.
+sample is dropped while the downstream storage accepts a word per cycle.
+
+The encoder output goes through a small elastic buffer (eight words). If the storage pauses for a
+few cycles, the sampler keeps running and the encoded words wait in the buffer instead of being
+lost. A run that ends during a pause keeps its repeat word and the raw value that follows it,
+including when the pause overlaps the final run word requested by the storage flush. The buffer
+is only a few words deep and covers short pauses; a sustained stall on incompressible data still
+needs the storage to make progress.
 
 RUN also emits a repeat word in two other cases. When the count reaches `rle_length - 1`, the
 word is stored and the sample of that cycle starts a new count. When the storage is one word from

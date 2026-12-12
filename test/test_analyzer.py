@@ -13,6 +13,7 @@ from migen import *
 from litex.soc.interconnect import csr_bus
 
 from litescope import LiteScopeAnalyzer
+from litescope.core import _RLE
 from litescope.software.dump.common import DumpData
 
 
@@ -496,6 +497,76 @@ class TestAnalyzer(unittest.TestCase):
         self.assertTrue(all(b == (a + 1) % 4 for (a, _), (b, _) in zip(runs, runs[1:])), msg=f"{runs}")
         self.assertEqual([n for v, n in runs[1:-1]], [{0: 4}.get(v, 1) for v, n in runs[1:-1]],
             msg=f"{runs}")
+
+    def test_analyzer_rle_storage_stalls(self):
+        # The sampler keeps producing one sample per cycle while the storage pauses for three
+        # cycles out of every fifteen. The encoder must buffer the encoded words instead of
+        # dropping them; 11 identical samples followed by four changes must stay below eight
+        # stored words per group.
+        samples = []
+        for group in range(128):
+            value = (3*group) & 0xf
+            samples += [value]*11 + [(value + i) & 0xf for i in range(1, 5)]
+
+        class DUT(Module):
+            def __init__(self):
+                self.submodules.rle = _RLE(4, 5, 8)
+                self.data = []
+                self.done = False
+                self.sink_ready = True
+                self.max_backlog = 0
+
+        def source_generator(dut):
+            rle = dut.rle
+            yield from rle.enable.write(1)
+            yield rle.external_enable.eq(1)
+            yield rle.sink.valid.eq(0)
+            yield rle.sink.hit.eq(0)
+            yield rle.flush.eq(0)
+            for i in range(8):
+                yield
+            for i, sample in enumerate(samples):
+                yield rle.sink.data.eq(sample)
+                yield rle.sink.hit.eq(1 if i == 0 else 0)
+                yield rle.sink.valid.eq(1)
+                if not (yield rle.sink.ready):
+                    dut.sink_ready = False
+                yield
+            yield rle.sink.valid.eq(0)
+            yield rle.sink.hit.eq(0)
+            for i in range(4):
+                yield
+            yield rle.flush.eq(1)
+            yield
+            yield rle.flush.eq(0)
+            for i in range(300):
+                yield
+            dut.done = True
+
+        def sink_generator(dut):
+            quiet = 0
+            for cycle in range(5000):
+                ready = (cycle % 15) >= 3
+                yield dut.rle.source.ready.eq(ready)
+                yield
+                dut.max_backlog = max(dut.max_backlog, (yield dut.rle.source_level))
+                if (yield dut.rle.source.valid) and ready:
+                    dut.data.append((yield dut.rle.source.data))
+                    quiet = 0
+                elif dut.done:
+                    quiet += 1
+                    if quiet > 50:
+                        break
+
+        dut = DUT()
+        run_simulation(dut, {"scope": [source_generator(dut), sink_generator(dut)]}, {"scope": 10})
+
+        self.assertTrue(dut.sink_ready)
+        self.assertLessEqual(dut.max_backlog, 8)
+        self.assertLessEqual(len(dut.data), 8*128 + 8)
+        encoded = DumpData(5)
+        encoded.extend(dut.data)
+        self.assertEqual(list(encoded.decode_rle(data_width=4)), samples)
 
     def test_analyzer_rle_disabled_keeps_raw_capture(self):
         def generator(dut):

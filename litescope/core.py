@@ -163,11 +163,12 @@ class _SubSampler(LiteXModule):
 # LiteScope Analyzer Run Length Encoder -----------------------------------------------------------
 
 class _RLE(LiteXModule):
-    def __init__(self, data_width, storage_width, length):
+    def __init__(self, data_width, storage_width, length, buffer_depth=8):
         assert length >= 2
+        assert buffer_depth >= 1
 
         self.sink   = sink   = stream.Endpoint(core_layout(data_width))
-        self.source = source = stream.Endpoint(core_layout(storage_width))
+        self.buffer_depth = buffer_depth
 
         self.enable = CSRStorage()
         self.external_enable = Signal(reset=1)
@@ -186,26 +187,72 @@ class _RLE(LiteXModule):
         last_data    = Signal(data_width)
         pending_data = Signal(data_width)
         pending_hit  = Signal()
+        pending_valid = Signal()
         count        = Signal(count_width)
         rle_data     = Signal(storage_width)
 
+        # The probe stream is free-running: the sampler keeps producing one sample per scope
+        # cycle even when the storage/read path stalls. The buffer is a fall-through path: while
+        # empty, an encoded word goes straight to the storage with no added cycle (so an
+        # un-stalled capture keeps exactly the same word sequence as the unbuffered encoder).
+        # A stalled storage parks the words in the elastic FIFO instead of dropping them.
+        out_valid = Signal()
+        out_data  = Signal(storage_width)
+        out_hit   = Signal()
+
+        buffer = stream.SyncFIFO(core_layout(storage_width), buffer_depth, buffered=True)
+        buffer = ClockDomainsRenamer("scope")(buffer)
+        self.submodules += buffer
+        self.buffer = buffer
+        self.source = stream.Endpoint(core_layout(storage_width))
+
+        # Words accepted from the encoder but not yet consumed downstream. This count includes
+        # the FIFO and its output stage; the storage uses it to request the final run word at the
+        # same point as an unbuffered encoder would.
+        self.source_level = Signal(bits_for(buffer_depth + 2))
+
+        bypass    = Signal()
+        queue     = Signal()
+        blocked   = Signal()
+        enqueue   = Signal()
+        consumed  = Signal()
         self.comb += [
             rle_data[:count_width].eq(count),
             rle_data[marker_bit].eq(1),
+            bypass.eq(self.source_level == 0),
+            queue.eq(out_valid & (~bypass | ~self.source.ready)),
+            blocked.eq(out_valid & ~bypass & ~buffer.sink.ready),
+            sink.ready.eq(~blocked),
+            buffer.sink.valid.eq(queue),
+            buffer.sink.data.eq(out_data),
+            buffer.sink.hit.eq(out_hit),
+            buffer.source.ready.eq(~bypass & self.source.ready),
+            self.source.valid.eq(Mux(bypass, out_valid, buffer.source.valid)),
+            self.source.data.eq(Mux(bypass, out_data, buffer.source.data)),
+            self.source.hit.eq(Mux(bypass, out_hit, buffer.source.hit)),
+            enqueue.eq(queue & buffer.sink.ready),
+            consumed.eq(buffer.source.valid & buffer.source.ready),
+        ]
+        self.sync.scope += [
+            If(enqueue & ~consumed,
+                self.source_level.eq(self.source_level + 1)
+            ).Elif(~enqueue & consumed,
+                self.source_level.eq(self.source_level - 1)
+            )
         ]
 
         def emit_raw(data, hit):
             return [
-                source.valid.eq(1),
-                source.data.eq(data),
-                source.hit.eq(hit),
+                out_valid.eq(1),
+                out_data.eq(data),
+                out_hit.eq(hit),
             ]
 
         def emit_rle():
             return [
-                source.valid.eq(1),
-                source.data.eq(rle_data),
-                source.hit.eq(1),
+                out_valid.eq(1),
+                out_data.eq(rle_data),
+                out_hit.eq(1),
             ]
 
         fsm = FSM(reset_state="BYPASS")
@@ -213,54 +260,81 @@ class _RLE(LiteXModule):
         self.submodules += fsm
 
         fsm.act("BYPASS",
-            source.valid.eq(sink.valid),
-            source.data.eq(sink.data),
-            source.hit.eq(sink.hit),
-            sink.ready.eq(source.ready),
-            If(sink.valid & source.ready & active_enable & sink.hit,
+            out_valid.eq(sink.valid),
+            out_data.eq(sink.data),
+            out_hit.eq(sink.hit),
+            If(sink.valid & sink.ready & active_enable & sink.hit,
                 NextValue(last_data, sink.data),
                 NextState("RUN")
             )
         )
-        # The probe stream does not stall (the Trigger always accepts samples): RUN consumes one
-        # sample per cycle and emits at most one word per cycle. A new value after a run gives
-        # two words (run, raw value): the raw value is emitted on the next cycle from Pending
-        # (a run only grows on cycles that emit nothing, so Pending is free when a run ends).
-        pending_valid = Signal()
+        # RUN consumes one sample per cycle and emits at most one word per cycle. A new value
+        # after a run gives two words (run, raw value): the raw value is emitted on the next
+        # cycle from Pending (a run only grows on cycles that emit nothing, so Pending is free
+        # when a run ends).
         fsm.act("RUN",
-            sink.ready.eq(1),
+            out_valid.eq(0),
+            out_data.eq(0),
+            out_hit.eq(0),
             If(~active_enable,
                 NextValue(count, 0),
                 NextValue(pending_valid, 0),
                 NextState("BYPASS")
-            ).Elif(self.flush & (count != 0),
-                emit_rle(),
-                NextValue(count, 0)
             ).Else(
-                If(pending_valid,
-                    emit_raw(pending_data, pending_hit)
-                ),
-                NextValue(pending_valid, 0),
-                If(sink.valid,
-                    If(sink.data == last_data,
-                        If(count == max_count,
-                            emit_rle(),
+                If(self.flush & (count != 0),
+                    emit_rle(),
+                    If(sink.ready,
+                        # Flushing the pending count must not discard the sample that is
+                        # arriving in the same cycle: keep it as the first repeat of a new
+                        # count, or park it as the raw value after the emitted run.
+                        If(sink.valid & (sink.data == last_data),
                             NextValue(count, 1)
                         ).Else(
-                            NextValue(count, count + 1)
-                        )
-                    ).Else(
-                        NextValue(last_data, sink.data),
-                        If((count != 0) | pending_valid,
-                            If(count != 0,
-                                emit_rle()
-                            ),
                             NextValue(count, 0),
-                            NextValue(pending_data,  sink.data),
-                            NextValue(pending_hit,   sink.hit),
-                            NextValue(pending_valid, 1)
+                            If(sink.valid,
+                                NextValue(last_data, sink.data),
+                                NextValue(pending_data, sink.data),
+                                NextValue(pending_hit,  sink.hit),
+                                NextValue(pending_valid, 1)
+                            )
+                        )
+                    )
+                ).Else(
+                    If(pending_valid,
+                        emit_raw(pending_data, pending_hit)
+                    ),
+                    If(sink.ready,
+                        NextValue(pending_valid, 0)
+                    ),
+                    If(sink.valid,
+                        If(sink.data == last_data,
+                            If(count == max_count,
+                                emit_rle(),
+                                If(sink.ready,
+                                    NextValue(count, 1)
+                                )
+                            ).Else(
+                                If(sink.ready,
+                                    NextValue(count, count + 1)
+                                )
+                            )
                         ).Else(
-                            emit_raw(sink.data, sink.hit)
+                            If(sink.ready,
+                                NextValue(last_data, sink.data)
+                            ),
+                            If((count != 0) | pending_valid,
+                                If(count != 0,
+                                    emit_rle()
+                                ),
+                                If(sink.ready,
+                                    NextValue(count, 0),
+                                    NextValue(pending_data,  sink.data),
+                                    NextValue(pending_hit,   sink.hit),
+                                    NextValue(pending_valid, 1)
+                                )
+                            ).Else(
+                                emit_raw(sink.data, sink.hit)
+                            )
                         )
                     )
                 )
@@ -292,7 +366,7 @@ class _Mux(LiteXModule):
 # LiteScope Analyzer Storage -----------------------------------------------------------------------
 
 class _Storage(LiteXModule):
-    def __init__(self, data_width, depth):
+    def __init__(self, data_width, depth, input_level=None):
         self.sink = sink = stream.Endpoint(core_layout(data_width))
         self.armed    = Signal()
         self.post_hit = Signal()
@@ -303,6 +377,14 @@ class _Storage(LiteXModule):
 
         self.length    = CSRStorage(bits_for(depth))
         self.offset    = CSRStorage(bits_for(depth))
+
+        # Number of words already produced by an optional front-end (the RLE elastic buffer)
+        # that have not reached the sample memory yet.
+        self.input_level = Signal(bits_for(depth + 16))
+        if input_level is not None:
+            self.comb += self.input_level.eq(input_level)
+        else:
+            self.comb += self.input_level.eq(0)
 
         read_width = min(32, data_width)
         self.mem_level = CSRStatus(bits_for(depth))
@@ -391,7 +473,9 @@ class _Storage(LiteXModule):
             mem_flush.wait.eq(1),
             mem.source.ready.eq(1),
             flush_read.eq(1),
-            If(mem_flush.done,
+            # Also wait for an optional front-end buffer (RLE) to drain: its leftovers from a
+            # previous capture must not be taken as pre-trigger samples of the next one.
+            If(mem_flush.done & (self.input_level == 0),
                 NextState("WAIT")
             )
         )
@@ -415,7 +499,7 @@ class _Storage(LiteXModule):
             If(mem.source.valid & mem.source.ready,
                 NextValue(pre_count, pre_count - 1)
             ),
-            self.flush.eq((length != 0) & (mem.level >= (length - 1))),
+            self.flush.eq((length != 0) & ((mem.level + self.input_level) >= (length - 1))),
             If(mem.level < length,
                 sink.connect(mem.sink, omit={"hit"})
             ),
@@ -499,7 +583,8 @@ class LiteScopeAnalyzer(LiteXModule):
         # --------
         if with_rle:
             self.rle = _RLE(data_width, storage_width, rle_length)
-        self.storage = _Storage(storage_width, depth)
+        self.storage = _Storage(storage_width, depth,
+            input_level = self.rle.source_level if with_rle else None)
         if with_rle:
             self.comb += [
                 self.rle.external_enable.eq(self.storage.post_hit),
