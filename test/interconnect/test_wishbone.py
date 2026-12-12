@@ -4,11 +4,14 @@
 # Copyright (c) 2019 Florent Kermarrec <florent@enjoy-digital.fr>
 # SPDX-License-Identifier: BSD-2-Clause
 
+import re
+import random
 import unittest
 
 from migen import *
 
 from litex.gen import *
+from litex.gen.fhdl import verilog
 
 from litex.soc.interconnect import csr_bus, wishbone
 
@@ -752,6 +755,85 @@ class TestWishboneDecoder(unittest.TestCase):
 # InterconnectShared -------------------------------------------------------------------------------
 
 class TestWishboneInterconnectShared(unittest.TestCase):
+    class ControllableReadSlave(LiteXModule):
+        def __init__(self, data, response_delay, use_error=False):
+            self.bus = wishbone.Interface(data_width=32, address_width=32, addressing="word", mode="r")
+            self.response_delay = response_delay
+            self.use_error      = Signal(reset=1 if use_error else 0)
+            self.remaining      = Signal(max=max(1, response_delay + 1))
+            self.pending        = Signal()
+
+            self.comb += [
+                self.bus.dat_r.eq(data),
+                self.bus.ack.eq(self.pending & (self.remaining == 0) & ~self.use_error),
+                self.bus.err.eq(self.pending & (self.remaining == 0) & self.use_error),
+            ]
+            self.sync += [
+                If(self.bus.cyc & self.bus.stb & ~self.pending,
+                    self.pending.eq(1),
+                    self.remaining.eq(response_delay),
+                ).Elif(self.pending & (self.remaining != 0),
+                    self.remaining.eq(self.remaining - 1),
+                ).Else(
+                    self.pending.eq(0),
+                )
+            ]
+
+    class ImmediateReadSlave(LiteXModule):
+        def __init__(self, data):
+            self.bus = wishbone.Interface(data_width=32, address_width=32, addressing="word", mode="r")
+            self.comb += [
+                self.bus.dat_r.eq(data),
+                self.bus.ack.eq(self.bus.cyc & self.bus.stb),
+            ]
+
+    class TimeoutRecoveryDUT(LiteXModule):
+        def __init__(self, response_delay, use_error=False, register=False):
+            self.m = wishbone.Interface(data_width=32, address_width=32, addressing="word", mode="r")
+            self.delayed_slave = TestWishboneInterconnectShared.ControllableReadSlave(
+                data           = 0x1234_5678,
+                response_delay = response_delay,
+                use_error      = use_error,
+            )
+            self.immediate_slave = TestWishboneInterconnectShared.ImmediateReadSlave(0x9abc_def0)
+            self.submodules += self.delayed_slave, self.immediate_slave
+            self.submodules.shared = wishbone.InterconnectShared(
+                masters = [self.m],
+                slaves  = [
+                    (lambda a: a[3] == 0, self.delayed_slave.bus),
+                    (lambda a: a[3] == 1, self.immediate_slave.bus),
+                ],
+                register       = register,
+                timeout_cycles = 3,
+            )
+
+    def read_transaction(self, bus, address):
+        yield bus.cyc.eq(1)
+        yield bus.stb.eq(1)
+        yield bus.we.eq(0)
+        yield bus.adr.eq(address)
+        yield
+        cycle = 0
+        while not (yield (bus.ack | bus.err)):
+            yield
+            cycle += 1
+        response = (
+            cycle,
+            (yield bus.ack),
+            (yield bus.err),
+            (yield bus.dat_r),
+        )
+        yield bus.cyc.eq(0)
+        yield bus.stb.eq(0)
+        yield bus.adr.eq(0)
+        yield
+        return response
+
+    def read_transaction_logged(self, bus, address, events, name):
+        response = yield from self.read_transaction(bus, address)
+        events.append((name, *response))
+        return response
+
     def test_two_masters_route_to_two_slaves(self):
         # m0 and m1 both reach both s0 and s1 through one InterconnectShared.
         class DUT(LiteXModule):
@@ -823,9 +905,7 @@ class TestWishboneInterconnectShared(unittest.TestCase):
 
         run_simulation(dut, [m0_workflow(), m1_workflow()])
 
-    def test_timeout_acks_stuck_slave(self):
-        # A master targeting a region where no slave answers must see the Timeout fake an ack
-        # within `timeout_cycles` (with all-1s data, per the wishbone.Timeout implementation).
+    def test_timeout_is_distinct_from_all_ones_read_data(self):
         class DUT(LiteXModule):
             def __init__(self):
                 self.m  = wishbone.Interface(data_width=32, address_width=32, addressing="word")
@@ -834,15 +914,223 @@ class TestWishboneInterconnectShared(unittest.TestCase):
                 self.submodules.shared = wishbone.InterconnectShared(
                     masters = [self.m],
                     slaves  = [(lambda a: 1, self.dead)],   # always-match
-                    timeout_cycles = 64,
+                    timeout_cycles = 3,
                 )
 
         dut = DUT()
 
         def gen():
-            value = yield from dut.m.read(0x00)
-            # Timeout returns all-ones on the data bus.
+            cycle, ack, error, value = yield from self.read_transaction(dut.m, 0x00)
+            self.assertEqual(cycle, 2)
+            self.assertEqual(ack, 0)
+            self.assertEqual(error, 1)
             self.assertEqual(value, 0xFFFF_FFFF)
             self.assertEqual((yield dut.shared.timeout.error), 1)
 
         run_simulation(dut, gen())
+
+    def test_all_ones_data_without_timeout_is_a_normal_read(self):
+        class DUT(LiteXModule):
+            def __init__(self):
+                self.m = wishbone.Interface(data_width=32, address_width=32, addressing="word", mode="r")
+                self.all_ones_slave = TestWishboneInterconnectShared.ImmediateReadSlave(0xFFFF_FFFF)
+                self.submodules += self.all_ones_slave
+                self.submodules.shared = wishbone.InterconnectShared(
+                    masters       = [self.m],
+                    slaves        = [(lambda a: 1, self.all_ones_slave.bus)],
+                    timeout_cycles = 3,
+                )
+
+        dut = DUT()
+
+        def gen():
+            cycle, ack, error, value = yield from self.read_transaction(dut.m, 0x00)
+            self.assertEqual((cycle, ack, error, value), (0, 1, 0, 0xFFFF_FFFF))
+            self.assertEqual((yield dut.shared.timeout.error), 0)
+
+        run_simulation(dut, gen())
+
+    def test_timeout_makes_standard_read_helper_raise_bus_error(self):
+        class DUT(LiteXModule):
+            def __init__(self):
+                self.m = wishbone.Interface(data_width=32, address_width=32, addressing="word")
+                self.dead = wishbone.Interface(data_width=32, address_width=32, addressing="word")
+                self.submodules.shared = wishbone.InterconnectShared(
+                    masters        = [self.m],
+                    slaves         = [(lambda a: 1, self.dead)],
+                    timeout_cycles = 3,
+                )
+
+        dut = DUT()
+
+        def gen():
+            with self.assertRaisesRegex(ValueError, "bus error"):
+                yield from dut.m.read(0x00)
+
+        run_simulation(dut, gen())
+
+    def test_timeout_recovery_sequences(self):
+        rng = random.Random(42)
+        cases = [
+            (rng.randrange(1, 4), bool(rng.getrandbits(1)), bool(rng.getrandbits(1)))
+            for _ in range(128)
+        ]
+        self.assertEqual(len(set(cases)), 12)
+
+        def run_case(response_delay, use_error, same_slave, register):
+            dut = self.TimeoutRecoveryDUT(response_delay, use_error, register=register)
+            slave_events = []
+            monitor_running = [True]
+
+            def monitor():
+                cycle = 0
+                while monitor_running[0]:
+                    if (yield dut.delayed_slave.bus.ack) or (yield dut.delayed_slave.bus.err):
+                        slave_events.append((
+                            cycle,
+                            (yield dut.delayed_slave.bus.ack),
+                            (yield dut.delayed_slave.bus.err),
+                            (yield dut.delayed_slave.bus.dat_r),
+                        ))
+                    yield
+                    cycle += 1
+
+            def gen():
+                events = []
+                timeout_cycle_expected = 3 if register else 2
+                timeout_cycle, timeout_ack, timeout_err, timeout_data = yield from self.read_transaction_logged(
+                    dut.m, 0x00, events, "timeout")
+                self.assertEqual((timeout_cycle, timeout_ack, timeout_err, timeout_data),
+                    (timeout_cycle_expected, 0, 1, 0xFFFF_FFFF))
+
+                recovery_address = 0x00 if same_slave else 0x08
+                recovery_cycle, recovery_ack, recovery_err, recovery_data = yield from self.read_transaction_logged(
+                    dut.m, recovery_address, events, "recovery")
+                expected_data = 0x1234_5678 if same_slave else 0x9abc_def0
+                expected_err = 1 if same_slave and use_error else 0
+                expected_cycle = response_delay + 1 if same_slave else int(register)
+                self.assertEqual((recovery_cycle, recovery_ack, recovery_err, recovery_data),
+                    (expected_cycle, 1 - expected_err, expected_err, expected_data))
+                self.assertEqual(events, [
+                    ("timeout", timeout_cycle_expected, 0, 1, 0xFFFF_FFFF),
+                    ("recovery", expected_cycle, 1 - expected_err, expected_err, expected_data),
+                ])
+                yield
+                yield
+                monitor_running[0] = False
+
+            run_simulation(dut, [gen(), monitor()])
+            stale_response = (
+                timeout_cycle_expected + 1 + response_delay,
+                0 if use_error else 1,
+                1 if use_error else 0,
+                0x1234_5678,
+            )
+            if not same_slave:
+                self.assertEqual(slave_events, [stale_response])
+            else:
+                self.assertIn(stale_response, slave_events[:-1])
+                self.assertEqual(slave_events[-1], (
+                    timeout_cycle_expected + 4 + response_delay,
+                    0 if use_error else 1,
+                    1 if use_error else 0,
+                    0x1234_5678,
+                ))
+
+        for response_delay, use_error, same_slave in cases:
+            with self.subTest(response_delay=response_delay, use_error=use_error, same_slave=same_slave):
+                run_case(response_delay, use_error, same_slave, False)
+
+        for response_delay, use_error, same_slave in cases:
+            with self.subTest(
+                response_delay = response_delay,
+                use_error      = use_error,
+                same_slave     = same_slave,
+                register       = True,
+            ):
+                run_case(response_delay, use_error, same_slave, True)
+
+    def test_normal_reads_complete_within_one_bus_clock(self):
+        class DUT(LiteXModule):
+            def __init__(self):
+                self.m = wishbone.Interface(data_width=32, address_width=32, addressing="word", mode="r")
+                self.slave = TestWishboneInterconnectShared.ImmediateReadSlave(0x5a5a_a5a5)
+                self.submodules += self.slave
+                self.submodules.shared = wishbone.InterconnectShared(
+                    masters       = [self.m],
+                    slaves        = [(lambda a: 1, self.slave.bus)],
+                    timeout_cycles = 16,
+                )
+
+        dut = DUT()
+
+        def gen():
+            for _ in range(8):
+                cycle, ack, error, value = yield from self.read_transaction(dut.m, 0x00)
+                self.assertEqual((cycle, ack, error, value), (0, 1, 0, 0x5a5a_a5a5))
+
+        run_simulation(dut, gen())
+
+    def test_registered_decoder_preserves_normal_read_completion(self):
+        dut = self.TimeoutRecoveryDUT(response_delay=1, register=True)
+
+        def gen():
+            cycle, ack, error, value = yield from self.read_transaction(dut.m, 0x08)
+            self.assertEqual((cycle, ack, error, value), (1, 1, 0, 0x9abc_def0))
+
+        run_simulation(dut, gen())
+
+    def test_stale_response_is_dropped_before_a_later_recovery(self):
+        dut = self.TimeoutRecoveryDUT(response_delay=2, use_error=True)
+
+        def gen():
+            yield from self.read_transaction(dut.m, 0x00)
+            # Let the original slave's error arrive inside the three-cycle response guard.
+            for _ in range(2):
+                yield
+            cycle, ack, error, value = yield from self.read_transaction(dut.m, 0x00)
+            self.assertEqual((cycle, ack, error, value), (3, 0, 1, 0x1234_5678))
+
+        run_simulation(dut, gen())
+
+    def test_back_to_back_single_beat_reads_are_one_transaction_per_cycle(self):
+        class DUT(LiteXModule):
+            def __init__(self):
+                self.m = wishbone.Interface(data_width=32, address_width=32, addressing="word", mode="r")
+                self.slave = TestWishboneInterconnectShared.ImmediateReadSlave(0x0f0f_f0f0)
+                self.submodules += self.slave
+                self.submodules.shared = wishbone.InterconnectShared(
+                    masters       = [self.m],
+                    slaves        = [(lambda a: 1, self.slave.bus)],
+                    timeout_cycles = 16,
+                )
+
+        dut = DUT()
+
+        def gen():
+            yield dut.m.cyc.eq(1)
+            yield dut.m.stb.eq(1)
+            yield dut.m.we.eq(0)
+            for address in range(8):
+                yield dut.m.adr.eq(address)
+                yield
+                self.assertEqual(((yield dut.m.ack), (yield dut.m.err), (yield dut.m.dat_r)),
+                    (1, 0, 0x0f0f_f0f0))
+            yield dut.m.cyc.eq(0)
+            yield dut.m.stb.eq(0)
+            yield
+
+        run_simulation(dut, gen())
+
+    def test_timeout_recovery_generates_verilog_without_latches(self):
+        dut = self.TimeoutRecoveryDUT(response_delay=2, use_error=True)
+        generated = verilog.convert(dut, name="wishbone_timeout_recovery").main_source
+
+        self.assertNotIn("always_latch", generated)
+        blocks = re.findall(r"always @\(\*\) begin(.*?)\n\s*end", generated, flags=re.S)
+        self.assertTrue(blocks)
+        for block in blocks:
+            targets = set(re.findall(r"^\s*([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?)\s*=", block, flags=re.M))
+            for target in targets:
+                assignments = re.findall(rf"(?m)^\s*{re.escape(target)}\s*=", block)
+                self.assertGreater(len(assignments), 1)

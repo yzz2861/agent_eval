@@ -83,7 +83,7 @@ class Interface(Record):
         yield self.cyc.eq(1)
         yield self.stb.eq(1)
         yield
-        while not (yield self.ack):
+        while not (yield (self.ack | self.err)):
             yield
         yield self.cyc.eq(0)
         yield self.stb.eq(0)
@@ -342,21 +342,63 @@ class ClockDomainCrossing(LiteXModule):
 # Wishbone Timeout ---------------------------------------------------------------------------------
 
 class Timeout(LiteXModule):
-    def __init__(self, master, cycles):
+    def __init__(self, master, cycles, slave_sel=None, slave_ack=None, slave_err=None, inhibit=None):
         self.error = Signal()
 
         # # #
 
         timer = WaitTimer(cycles)
         self.submodules += timer
+        if slave_sel is None:
+            slave_sel = Signal(1, reset=1)
+        if slave_ack is None:
+            slave_ack = master.ack
+        if slave_err is None:
+            slave_err = master.err
+        if inhibit is None:
+            inhibit = Signal(len(slave_sel), reset=0)
+        self.inhibit = inhibit
+
+        timed_out_slave = Signal(len(slave_sel), reset=1)
+        guard_count     = Signal(3)
+        request_active  = Signal()
+        timer_wait      = Signal()
+        fsm             = FSM(reset_state="IDLE")
+        self.submodules += fsm
+
+        slave_blocked = (slave_sel == timed_out_slave) & (guard_count != 0)
+        filtered_ack  = slave_ack & ~slave_blocked
+        filtered_err  = slave_err & ~slave_blocked
+        timeout_event = timer.done & timer_wait
+
         self.comb += [
-            timer.wait.eq(master.stb & master.cyc & ~master.ack),
-            If(timer.done,
+            request_active.eq(master.stb & master.cyc),
+            timer_wait.eq(request_active & ~(filtered_ack | filtered_err) & (guard_count == 0)),
+            timer.wait.eq(timer_wait),
+            self.error.eq(timeout_event),
+            self.inhibit.eq(Mux(slave_blocked, timed_out_slave, 0)),
+            master.ack.eq(Mux(timeout_event, 1, filtered_ack)),
+            master.err.eq(Mux(timeout_event, 1, filtered_err)),
+            If(timeout_event,
                 master.dat_r.eq((2**len(master.dat_w))-1),
-                master.ack.eq(1),
-                self.error.eq(1)
-            )
+            ),
         ]
+
+        fsm.act("IDLE",
+            If(timeout_event,
+                NextValue(timed_out_slave, slave_sel),
+                NextValue(guard_count, 3),
+                NextState("GUARD"),
+            )
+        )
+        fsm.act("GUARD",
+            If(guard_count == 1,
+                NextValue(guard_count, 0),
+                NextState("IDLE")
+            ).Else(
+                NextValue(guard_count, guard_count - 1)
+            )
+        )
 
 # Wishbone Interconnect ----------------------------------------------------------------------------
 
@@ -430,10 +472,18 @@ class Decoder(LiteXModule):
     # 1) wishbone.Slave reference.
     # register adds flip-flops after the address comparators. Improves timing,
     # but breaks Wishbone combinatorial feedback.
-    def __init__(self, master, slaves, register=False):
+    def __init__(self, master, slaves, register=False, slave_inhibit=None):
         ns = len(slaves)
         slave_sel = Signal(ns)
         slave_sel_r = Signal(ns)
+        slave_ack  = Signal()
+        slave_err  = Signal()
+        if slave_inhibit is None:
+            slave_inhibit = Signal(ns)
+        self.slave_sel_r = slave_sel_r
+        self.slave_ack   = slave_ack
+        self.slave_err   = slave_err
+        self.slave_inhibit = slave_inhibit
 
         # decode slave addresses
         self.comb += [slave_sel[i].eq(fun(master.adr))
@@ -450,13 +500,19 @@ class Decoder(LiteXModule):
                     self.comb += getattr(slave[1], name).eq(getattr(master, name))
 
         # combine cyc with slave selection signals
-        self.comb += [slave[1].cyc.eq(master.cyc & slave_sel[i])
-            for i, slave in enumerate(slaves)]
-
-        # generate master ack (resp. err) by ORing all slave acks (resp. errs)
         self.comb += [
-            master.ack.eq(Reduce("OR", [slave[1].ack for slave in slaves])),
-            master.err.eq(Reduce("OR", [slave[1].err for slave in slaves]))
+            slaves[i][1].cyc.eq(master.cyc & slave_sel[i] & ~slave_inhibit[i])
+            for i in range(ns)
+        ]
+
+        # generate master ack (resp. err) by ORing selected slave acks (resp. errs)
+        slave_acks = [slave_sel_r[i] & slaves[i][1].ack for i in range(ns)]
+        slave_errs = [slave_sel_r[i] & slaves[i][1].err for i in range(ns)]
+        self.comb += [
+            slave_ack.eq(Reduce("OR", slave_acks)),
+            slave_err.eq(Reduce("OR", slave_errs)),
+            master.ack.eq(slave_ack),
+            master.err.eq(slave_err),
         ]
 
         # mux (1-hot) slave data return
@@ -469,10 +525,16 @@ class InterconnectShared(LiteXModule):
         data_width, addressing = get_check_parameters(ports=masters + [s for _, s in slaves])
         adr_width = max([m.adr_width for m in masters])
         shared = Interface(data_width=data_width, adr_width=adr_width, addressing=addressing)
+        slave_inhibit = Signal(len(slaves))
         self.arbiter = Arbiter(masters, shared, mode=arbiter)
-        self.decoder = Decoder(shared, slaves, register)
+        self.decoder = Decoder(shared, slaves, register, slave_inhibit=slave_inhibit)
         if timeout_cycles is not None:
-            self.timeout = Timeout(shared, timeout_cycles)
+            self.timeout = Timeout(shared, timeout_cycles,
+                slave_sel = self.decoder.slave_sel_r,
+                slave_ack = self.decoder.slave_ack,
+                slave_err = self.decoder.slave_err,
+                inhibit   = slave_inhibit,
+            )
 
 
 class Crossbar(LiteXModule):
