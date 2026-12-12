@@ -14,6 +14,7 @@ from veriloggen.seq.seq import Seq, make_condition
 
 
 _tmp_count = 0
+MAX_CANCELABLE_DELAY = 4
 
 
 def reset():
@@ -297,9 +298,65 @@ class FSM(vtypes.VeriloggenNode):
         self.If(cond)
         return self
 
-    def Delay(self, delay):
+    def Delay(self, delay, cancel=None, cancelable=False, cancellable=False,
+              cancel_on_exit=None):
         self.next_kwargs['delay'] = delay
+
+        if cancel is None:
+            for option in (cancelable, cancellable, cancel_on_exit):
+                if option is not None and option is not False:
+                    # True is the internal marker for a state-exit-only cancel.
+                    cancel = True if option is True else option
+                    if cancel_on_exit is None:
+                        cancel_on_exit = True
+                    break
+
+        if cancel is not None and cancel is not False:
+            self.next_kwargs['cancel'] = cancel
+            if cancel_on_exit is not None:
+                self.next_kwargs['cancel_on_exit'] = cancel_on_exit
+            self._validate_cancellable_delay(delay)
         return self
+
+    def Cancel(self, cancel=None):
+        """Cancel a delayed action when it is explicitly revoked.
+
+        With no argument, the pending action is also cancelled when the FSM
+        leaves the state which submitted it.  Passing a hardware condition
+        additionally cancels the action whenever that condition is asserted.
+        Cancellation is only enabled for actions with a delay of four cycles
+        or less.
+        """
+        return self.CancelOnExit(cancel)
+
+    def Cancelable(self, cancel=None):
+        return self.CancelOnExit(cancel)
+
+    def Cancellable(self, cancel=None):
+        return self.CancelOnExit(cancel)
+
+    def CancelWhen(self, cancel):
+        self.next_kwargs['cancel'] = cancel
+        self.next_kwargs['cancel_on_exit'] = False
+        self._validate_cancellable_delay(self.next_kwargs.get('delay'))
+        return self
+
+    def CancelOnExit(self, cancel=None):
+        self.next_kwargs['cancel'] = True if cancel is None else cancel
+        self.next_kwargs['cancel_on_exit'] = True
+        self._validate_cancellable_delay(self.next_kwargs.get('delay'))
+        return self
+
+    def _validate_cancellable_delay(self, delay):
+        effective_delay = 0 if delay is None else delay
+        if not isinstance(effective_delay, int):
+            raise TypeError("Cancellable delay must be int, not '%s'" %
+                            str(type(effective_delay)))
+        if (effective_delay < 0 or
+                effective_delay > MAX_CANCELABLE_DELAY):
+            raise ValueError(
+                'Cancellable delay must be between 0 and %d cycles.' %
+                MAX_CANCELABLE_DELAY)
 
     def Keep(self, keep):
         self.next_kwargs['keep'] = keep
@@ -767,10 +824,20 @@ class FSM(vtypes.VeriloggenNode):
 
     # -------------------------------------------------------------------------
     def _add_statement(self, statement, index=None, keep=None, delay=None, cond=None,
-                       lazy_cond=False, eager_val=False, no_delay_cond=False):
+                       lazy_cond=False, eager_val=False, no_delay_cond=False,
+                       cancel=None, cancel_on_exit=None):
 
         cond = make_condition(cond)
         index = self._to_index(index) if index is not None else self.current
+
+        cancel_enabled = cancel is not None and cancel is not False
+        cancel_on_exit = (cancel_enabled and cancel_on_exit is not False)
+        if cancel_enabled:
+            effective_delay = 0 if delay is None else delay
+            self._validate_cancellable_delay(effective_delay)
+            # A cancellable action is a transaction: keep the value presented
+            # at submission instead of allowing a later write to replace it.
+            eager_val = True
 
         if keep is not None:
             for i in range(keep):
@@ -778,14 +845,16 @@ class FSM(vtypes.VeriloggenNode):
                 self._add_statement(statement, index=index,
                                     keep=None, delay=new_delay, cond=cond,
                                     lazy_cond=lazy_cond, eager_val=eager_val,
-                                    no_delay_cond=no_delay_cond)
+                                    no_delay_cond=no_delay_cond,
+                                    cancel=cancel,
+                                    cancel_on_exit=cancel_on_exit)
             return self
 
         if delay is not None and delay > 0:
             self._add_delayed_state(delay)
 
             if eager_val:
-                statement = [self._add_delayed_subst(s, index, delay)
+                statement = [self._add_delayed_subst(s, delay, index=index)
                              for s in statement]
 
             if not no_delay_cond:
@@ -793,10 +862,14 @@ class FSM(vtypes.VeriloggenNode):
                     cond = 1
 
                 if not lazy_cond:
-                    cond = self._add_delayed_cond(cond, index, delay)
+                    cond = self._add_delayed_cond(cond, index, delay,
+                                                  cancel=cancel,
+                                                  cancel_on_exit=cancel_on_exit)
 
                 else:  # lazy condition
-                    t = self._add_delayed_cond(1, index, delay)
+                    t = self._add_delayed_cond(1, index, delay,
+                                               cancel=cancel,
+                                               cancel_on_exit=cancel_on_exit)
                     if isinstance(cond, int) and cond == 1:
                         cond = t
                     else:
@@ -808,6 +881,10 @@ class FSM(vtypes.VeriloggenNode):
             self._add_dst_var(statement)
 
             return self
+
+        if cancel_enabled and cancel is not True:
+            cond = vtypes.Ands(cond if cond is not None else 1,
+                               vtypes.Not(cancel))
 
         if cond is not None:
             statement = [vtypes.If(cond)(*statement)]
@@ -828,21 +905,49 @@ class FSM(vtypes.VeriloggenNode):
                     self.dst_var[k] = v
 
     # -------------------------------------------------------------------------
-    def _add_delayed_cond(self, statement, index, delay):
+    def _add_delayed_cond(self, statement, index, delay, cancel=None,
+                          cancel_on_exit=True):
         name_prefix = '_'.join(
             ['', self.name, 'cond', str(index), str(self.tmp_count)])
         self.tmp_count += 1
         prev = statement
+
+        cancel_enabled = cancel is not None and cancel is not False
+        cancel_signal = cancel if cancel_enabled and cancel is not True else None
+        state_match = None
+        if cancel_enabled and cancel_on_exit:
+            self._add_mark(index)
+            state_match = (self.state == self._get_mark(index))
+
         for i in range(delay):
             tmp_name = '_'.join([name_prefix, str(i + 1)])
             tmp = self.m.Reg(tmp_name, initval=0)
             self.delayed_cond[tmp_name] = tmp
-            self._add_statement([tmp(prev)], delay=i, no_delay_cond=True)
+
+            next_value = prev
+            if state_match is not None:
+                next_value = vtypes.Ands(next_value, state_match)
+            if cancel_signal is not None:
+                next_value = vtypes.Ands(next_value,
+                                         vtypes.Not(cancel_signal))
+
+            if cancel_enabled:
+                self._add_statement([tmp(next_value)], index=index, delay=i,
+                                    no_delay_cond=True)
+            else:
+                self._add_statement([tmp(prev)], delay=i,
+                                    no_delay_cond=True)
             prev = tmp
+
+        if cancel_enabled:
+            if cancel_signal is not None:
+                prev = vtypes.Ands(prev, vtypes.Not(cancel_signal))
+            if state_match is not None:
+                prev = vtypes.Ands(prev, state_match)
         return prev
 
     # -------------------------------------------------------------------------
-    def _add_delayed_subst(self, subst, index, delay):
+    def _add_delayed_subst(self, subst, delay, index=None):
         if not isinstance(subst, vtypes.Subst):
             return subst
         left = subst.left
@@ -862,7 +967,8 @@ class FSM(vtypes.VeriloggenNode):
         for i in range(delay):
             tmp_name = '_'.join([name_prefix, str(i + 1)])
             tmp = self.m.Reg(tmp_name, width, initval=0, signed=signed)
-            self._add_statement([tmp(prev)], delay=i, no_delay_cond=True)
+            self._add_statement([tmp(prev)], index=index, delay=i,
+                                no_delay_cond=True)
             prev = tmp
         return left(prev)
 

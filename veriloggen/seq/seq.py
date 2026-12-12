@@ -12,6 +12,7 @@ from veriloggen.seq.reset_visitor import ResetVisitor
 
 
 _tmp_count = 0
+MAX_CANCELABLE_DELAY = 4
 
 
 def reset():
@@ -273,9 +274,59 @@ class Seq(vtypes.VeriloggenNode):
         self.If(cond)
         return self
 
-    def Delay(self, delay):
+    def Delay(self, delay, cancel=None, cancelable=False, cancellable=False,
+              cancel_on_exit=None):
         self.next_kwargs['delay'] = delay
+
+        if cancel is None:
+            for option in (cancelable, cancellable, cancel_on_exit):
+                if option is not None and option is not False:
+                    cancel = True if option is True else option
+                    break
+
+        if cancel is True:
+            raise ValueError('Seq cancellation requires a hardware condition.')
+
+        if cancel is not None and cancel is not False:
+            self.next_kwargs['cancel'] = cancel
+            self._validate_cancellable_delay(delay)
         return self
+
+    def Cancel(self, cancel=None):
+        """Cancel a delayed action when explicitly revoked.
+
+        Seq has no state, so its cancellation condition must be supplied by
+        the caller.  Cancellable delays are limited to four cycles.
+        """
+        return self.CancelWhen(cancel)
+
+    def Cancelable(self, cancel):
+        return self.CancelWhen(cancel)
+
+    def Cancellable(self, cancel):
+        return self.CancelWhen(cancel)
+
+    def CancelWhen(self, cancel):
+        if cancel is None:
+            raise ValueError('Seq cancellation requires a hardware condition.')
+        self.next_kwargs['cancel'] = cancel
+        self._validate_cancellable_delay(self.next_kwargs.get('delay'))
+        return self
+
+    def CancelOnExit(self, cancel=None):
+        # Kept for API parity with FSM; Seq actions have no source state.
+        return self.CancelWhen(cancel)
+
+    def _validate_cancellable_delay(self, delay):
+        effective_delay = 0 if delay is None else delay
+        if not isinstance(effective_delay, int):
+            raise TypeError("Cancellable delay must be int, not '%s'" %
+                            str(type(effective_delay)))
+        if (effective_delay < 0 or
+                effective_delay > MAX_CANCELABLE_DELAY):
+            raise ValueError(
+                'Cancellable delay must be between 0 and %d cycles.' %
+                MAX_CANCELABLE_DELAY)
 
     def Keep(self, keep):
         self.next_kwargs['keep'] = keep
@@ -619,9 +670,18 @@ class Seq(vtypes.VeriloggenNode):
 
     # -------------------------------------------------------------------------
     def _add_statement(self, statement, keep=None, delay=None, cond=None,
-                       lazy_cond=False, eager_val=False, no_delay_cond=False):
+                       lazy_cond=False, eager_val=False, no_delay_cond=False,
+                       cancel=None):
 
         cond = make_condition(cond)
+
+        cancel_enabled = cancel is not None and cancel is not False
+        if cancel_enabled:
+            effective_delay = 0 if delay is None else delay
+            self._validate_cancellable_delay(effective_delay)
+            # Capture each submitted value so subsequent writes cannot corrupt
+            # an action which is still pending.
+            eager_val = True
 
         if keep is not None:
             for i in range(keep):
@@ -629,7 +689,8 @@ class Seq(vtypes.VeriloggenNode):
                 self._add_statement(statement,
                                     keep=None, delay=new_delay, cond=cond,
                                     lazy_cond=lazy_cond, eager_val=eager_val,
-                                    no_delay_cond=no_delay_cond)
+                                    no_delay_cond=no_delay_cond,
+                                    cancel=cancel)
             return self
 
         if delay is not None and delay > 0:
@@ -642,10 +703,10 @@ class Seq(vtypes.VeriloggenNode):
                     cond = 1
 
                 if not lazy_cond:
-                    cond = self._add_delayed_cond(cond, delay)
+                    cond = self._add_delayed_cond(cond, delay, cancel=cancel)
 
                 else:  # lazy condition
-                    t = self._add_delayed_cond(1, delay)
+                    t = self._add_delayed_cond(1, delay, cancel=cancel)
                     if isinstance(cond, int) and cond == 1:
                         cond = t
                     else:
@@ -657,6 +718,10 @@ class Seq(vtypes.VeriloggenNode):
             self._add_dst_var(statement)
 
             return self
+
+        if cancel_enabled and cancel is not True:
+            cond = vtypes.Ands(cond if cond is not None else 1,
+                               vtypes.Not(cancel))
 
         if cond is not None:
             statement = [vtypes.If(cond)(*statement)]
@@ -677,15 +742,27 @@ class Seq(vtypes.VeriloggenNode):
                     self.dst_var[k] = v
 
     # -------------------------------------------------------------------------
-    def _add_delayed_cond(self, statement, delay):
+    def _add_delayed_cond(self, statement, delay, cancel=None):
         name_prefix = '_'.join(['', self.name, 'cond', str(self.tmp_count)])
         self.tmp_count += 1
         prev = statement
+
+        cancel_enabled = cancel is not None and cancel is not False
+        cancel_signal = cancel if cancel_enabled and cancel is not True else None
+
         for i in range(delay):
             tmp_name = '_'.join([name_prefix, str(i + 1)])
             tmp = self.m.Reg(tmp_name, initval=0)
-            self._add_statement([tmp(prev)], delay=i, no_delay_cond=True)
+            next_value = prev
+            if cancel_signal is not None:
+                next_value = vtypes.Ands(next_value,
+                                         vtypes.Not(cancel_signal))
+            self._add_statement([tmp(next_value)], delay=i,
+                                no_delay_cond=True)
             prev = tmp
+
+        if cancel_enabled and cancel_signal is not None:
+            prev = vtypes.Ands(prev, vtypes.Not(cancel_signal))
         return prev
 
     # -------------------------------------------------------------------------

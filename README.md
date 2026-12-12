@@ -394,6 +394,23 @@ Frequently-used abstractions
 - veriloggen.seq: Synchronous circuit builder (Seq)
 - veriloggen.fsm: Finite state machine builder (FSM)
 
+Delayed FSM actions are unchanged by default.  An action can opt in to
+cancellation with `Cancel`; exit cancellation prevents a queued action from
+writing after its source state has been left, while an optional condition
+cancels it on a specific cycle.
+
+```python
+# Cancelled when the state exits or when stop is asserted.
+fsm.If(start).Delay(3).Cancel(stop)(target(value))
+
+# Condition-only cancellation (the action may cross state boundaries).
+fsm.If(start).Delay(3, cancel=stop, cancel_on_exit=False)(target(value))
+```
+
+Cancellable actions support delays from zero through four cycles.  Their
+values are captured at submission, and their storage is fixed by the delay and
+number of action sites rather than by runtime activity.
+
 Please see examples and tests directories for many examples.
 
 
