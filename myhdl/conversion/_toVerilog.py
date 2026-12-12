@@ -690,6 +690,13 @@ class _ConvertVisitor(ast.NodeVisitor, _ConversionMixin):
             self.write(", ")
             self.visit(node.right)
         else:
+            addSignBit = (not node.signed) and \
+                         (self.context == _context.SIGNED) and \
+                         not _isConstant(node, self.tree.symdict)
+            if addSignBit:
+                # unsigned subexpression in a signed context: extend it
+                # with a sign bit so its value is preserved
+                self.write("$signed({1'b0, ")
             if isinstance(node.op, ast.RShift):
                 # Additional cast to signed of the full expression
                 # this is apparently required by cver - not sure if it
@@ -697,6 +704,7 @@ class _ConvertVisitor(ast.NodeVisitor, _ConversionMixin):
                 # It shouldn't hurt however.
                 if node.signed:
                     self.write("$signed")
+            context = self.context
             self.context = None
             if node.signed:
                 self.context = _context.SIGNED
@@ -705,7 +713,9 @@ class _ConvertVisitor(ast.NodeVisitor, _ConversionMixin):
             self.write(" %s " % opmap[type(node.op)])
             self.visit(node.right)
             self.write(")")
-            self.context = None
+            if addSignBit:
+                self.write("})")
+            self.context = context
 
     def checkOpWithNegIntbv(self, node, op):
         if op in ("+", "-", "*", "~", "&&", "||", "!"):
@@ -913,6 +923,7 @@ class _ConvertVisitor(ast.NodeVisitor, _ConversionMixin):
             v.visit(node.tree)
 
     def visit_Compare(self, node):
+        context = self.context
         self.context = None
         if node.signed:
             self.context = _context.SIGNED
@@ -921,7 +932,7 @@ class _ConvertVisitor(ast.NodeVisitor, _ConversionMixin):
         self.write(" %s " % opmap[type(node.ops[0])])
         self.visit(node.comparators[0])
         self.write(")")
-        self.context = None
+        self.context = context
 
     def visit_Constant(self, node):
         if node.value is None:
@@ -1315,6 +1326,8 @@ class _ConvertVisitor(ast.NodeVisitor, _ConversionMixin):
         lower, upper = node.slice.lower, node.slice.upper
         # special shortcut case for [:] slice
         if lower is None and upper is None:
+            if addSignBit:
+                self.write("})")
             return
 
         if isinstance(lower, ast.BinOp) and isinstance(lower.left, ast.Name) and isinstance(upper, ast.Name) and upper.id == lower.left.id and isinstance(lower.op, ast.Add):
@@ -1323,6 +1336,8 @@ class _ConvertVisitor(ast.NodeVisitor, _ConversionMixin):
             self.write("+:")
             self.visit(lower.right)
             self.write("]")
+            if addSignBit:
+                self.write("})")
             return
 
         self.write("[")
