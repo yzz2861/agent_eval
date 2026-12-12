@@ -62,7 +62,8 @@ class USBResetSequencer(Elaboratable):
         Hold-off signal that indicates that driving the bus should be delayed.
     vbus_connected: Signal(), input
         Indicates that the device is connected to VBUS. When this is de-asserted, the device will
-        be held in perpetual bus reset, and reset handshaking will be disabled.
+        be held in perpetual bus reset, and reset handshaking will be disabled. Any in-progress
+        chirp or reset handshake is aborted, and our transmit output is immediately released.
     line_state: Signal(2), input
         The UTMI linestate signals; used to read the current state of the USB D+ and D- lines.
     disconnect: Signal(), input
@@ -186,9 +187,12 @@ class USBResetSequencer(Elaboratable):
             # INITIALIZE -- we're immediately post-reset; we'll perform some minor setup
             with m.State('INITIALIZE'):
 
-                # If we're working in low-speed mode, configure the PHY accordingly.
+                # Start each session at full speed; or at low speed, if we're low-speed only.
+                # This also undoes any speed selection left over from a previous session.
                 with m.If(self.low_speed_only):
                     m.d.usb += self.current_speed.eq(USBSpeed.LOW)
+                with m.Else():
+                    m.d.usb += self.current_speed.eq(USBSpeed.FULL)
 
                 m.next = 'LS_FS_NON_RESET'
                 m.d.usb += [
@@ -295,6 +299,10 @@ class USBResetSequencer(Elaboratable):
                 ]
                 m.next = 'PREPARE_FOR_CHIRP_0'
 
+                # If VBUS is lost, abort the detection and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
+
 
             # PREPARE_FOR_CHIRP_0 / PREPARE_FOR_CHIRP_1-- wait states; in which we give the PHY
             # time to the mode we'll need to drive our high-speed chirp.
@@ -302,9 +310,17 @@ class USBResetSequencer(Elaboratable):
                 with m.If(~self.bus_busy):
                     m.next = 'PREPARE_FOR_CHIRP_1'
 
+                # If VBUS is lost, abort the detection and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
+
             with m.State('PREPARE_FOR_CHIRP_1'):
                 with m.If(~self.bus_busy):
                     m.next = 'DEVICE_CHIRP'
+
+                # If VBUS is lost, abort the detection and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
 
 
             # DEVICE_CHIRP -- the device produces a 'chirp' K, which advertises to the host that
@@ -329,6 +345,10 @@ class USBResetSequencer(Elaboratable):
                     ]
                     m.next = 'AWAIT_HOST_K'
 
+                # If VBUS is lost, abort the chirp and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
+
 
             # AWAIT_HOST_K -- we've now completed the device chirp; and are waiting to see if the host
             # will respond with an alternating sequence of K's and J's.
@@ -343,6 +363,10 @@ class USBResetSequencer(Elaboratable):
                 with m.If(self.line_state == self._LINE_STATE_FS_HS_K):
                     m.next = 'IN_HOST_K'
                     m.d.usb += line_state_time.eq(0)
+
+                # If VBUS is lost, abort the handshake and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
 
 
             # IN_HOST_K: we're seeing a host Chirp K as part of our handshake; we'll
@@ -363,6 +387,10 @@ class USBResetSequencer(Elaboratable):
                 with m.If(timer == self._CYCLES_2P5_MILLISECONDS):
                     m.next = 'IS_LOW_OR_FULL_SPEED'
 
+                # If VBUS is lost, abort the handshake and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
+
 
             # AWAIT_HOST_J -- we're waiting for the next Chirp J in the host chirp sequence
             with m.State('AWAIT_HOST_J'):
@@ -375,6 +403,10 @@ class USBResetSequencer(Elaboratable):
                 with m.If(self.line_state == self._LINE_STATE_FS_HS_J):
                     m.next = 'IN_HOST_J'
                     m.d.usb += line_state_time.eq(0)
+
+                # If VBUS is lost, abort the handshake and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
 
 
             # IN_HOST_J: we're seeing a host Chirp K as part of our handshake; we'll
@@ -404,6 +436,10 @@ class USBResetSequencer(Elaboratable):
                 with m.If(timer == self._CYCLES_2P5_MILLISECONDS):
                     m.next = 'IS_LOW_OR_FULL_SPEED'
 
+                # If VBUS is lost, abort the handshake and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
+
 
             # IS_HIGH_SPEED -- we've completed a high speed handshake, and are ready to
             # switch to high speed signaling
@@ -420,6 +456,10 @@ class USBResetSequencer(Elaboratable):
                 ]
 
                 m.next = 'HS_NON_RESET'
+
+                # If VBUS is lost, abort and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
 
 
             # IS_LOW_OR_FULL_SPEED -- we've decided the device is low/full speed (typically
@@ -446,6 +486,10 @@ class USBResetSequencer(Elaboratable):
                         line_state_time.eq(0)
                     ]
 
+                # If VBUS is lost, abort and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
+
 
             # DETECT_HS_SUSPEND -- we were operating at high speed, and just detected an event
             # which is either a reset or a suspend event; we'll now detect which.
@@ -467,6 +511,10 @@ class USBResetSequencer(Elaboratable):
                     with m.Else():
                         m.d.comb += self.bus_reset.eq(1)
                         m.next = 'START_HS_DETECTION'
+
+                # If VBUS is lost, abort and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
 
 
             # SUSPEND -- our device has entered USB suspend; we'll now wait for either a
@@ -517,6 +565,10 @@ class USBResetSequencer(Elaboratable):
                     with m.Else():
                         m.next = 'START_HS_DETECTION'
 
+                # If VBUS is lost, abort and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.next = 'INITIALIZE'
+
 
             # DISCONNECT -- our device has entered a forced USB disconnect; hold the device in
             # NON_DRIVING operating mode for Tddis=0.25us and wait for self.disconnect to go low.
@@ -539,5 +591,28 @@ class USBResetSequencer(Elaboratable):
                         self.termination_select.eq(1),
                     ]
                     m.next = 'INITIALIZE'
+
+                # If VBUS is lost, abort and re-initialize.
+                with m.If(~self.vbus_connected):
+                    m.d.usb += tddis.eq(0)
+                    m.next = 'INITIALIZE'
+
+        #
+        # VBUS disconnect handling.
+        #
+        # If VBUS is removed at any point -- during negotiation, normal operation, or suspend --
+        # the session is over. Immediately release our transmit output and any chirp signaling,
+        # and hold the device in reset; the FSM returns to INITIALIZE (above), so a later
+        # reconnect starts a fresh detection sequence rather than resuming a stale chirp.
+        #
+        with m.If(~self.vbus_connected):
+            m.d.comb += [
+                self.tx.valid  .eq(0),
+                self.bus_reset .eq(1),
+            ]
+            m.d.usb += [
+                self.operating_mode     .eq(UTMIOperatingMode.NORMAL),
+                self.termination_select .eq(UTMITerminationSelect.LS_FS_NORMAL),
+            ]
 
         return m

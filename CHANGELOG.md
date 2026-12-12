@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 -->
 
+## [Unreleased]
+### Fixed
+* USBResetSequencer now aborts an in-progress reset/chirp handshake when VBUS is removed:
+  the transmit output is released and chirp-mode outputs are cleared within two USB clocks,
+  the device is held in reset, and a later reconnect starts a fresh detection sequence.
+
+
 ## [0.2.3] - 2025-08-22
 ### Fixed
 * `luna.full_devices.USBSerialDevice` fails with Windows host.
