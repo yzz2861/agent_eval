@@ -368,12 +368,15 @@ class TestECC(unittest.TestCase):
                 self.submodules.ecc = LiteDRAMNativePortECC(self.port_from, self.port_to, **kwargs)
                 self.mem   = DRAMMemory(to_width, 4)
                 self.we_to = [] # port_to byte enables, one entry per write data handshake.
+                self.rd_to = [] # port_to read addresses, one entry per read command handshake.
 
         @passive
         def we_monitor(dut):
             while True:
                 if (yield dut.port_to.wdata.valid) and (yield dut.port_to.wdata.ready):
                     dut.we_to.append((yield dut.port_to.wdata.we))
+                if (yield dut.port_to.cmd.valid) and (yield dut.port_to.cmd.ready) and not (yield dut.port_to.cmd.we):
+                    dut.rd_to.append((yield dut.port_to.cmd.addr))
                 yield
 
         dut = DUT()
@@ -403,8 +406,8 @@ class TestECC(unittest.TestCase):
             yield
         yield port.wdata.valid.eq(0)
         yield port.wdata.we.eq(0)
-        # Let the write reach the memory before the next access.
-        for _ in range(8):
+        # Let the write (including a read-modify-write) reach the memory before the next access.
+        for _ in range(32):
             yield
 
     @staticmethod
@@ -458,30 +461,43 @@ class TestECC(unittest.TestCase):
         self.assertEqual(len(dut.we_to), 4)
 
     def test_ecc_we_partial_write(self):
-        # Verify partial writes through LiteDRAMNativePortECC: any byte enable set within an ECC
-        # word writes the full (re-encoded) ECC word, an ECC word with no byte enable set is left
-        # untouched (ECC words of 72 bits are 9 bytes of port_to byte enables).
+        # Verify partial writes through LiteDRAMNativePortECC: only the enabled data bytes change.
+        # The old codeword is read once, corrected/merged and written back whole; a full write
+        # skips the read. An ECC word with no byte enable set is left untouched (ECC words of
+        # 72 bits are 9 bytes of port_to byte enables).
         from_width, to_width = 64*8, 72*8
         words = 8
         full  = 2**(from_width//8) - 1
         dut   = self.ecc_we_dut(from_width, to_width)
         d0, d1, d2 = [seed_to_data(i, nbits=from_width) for i in range(3)]
 
-        def word(data, i):
-            return (data >> (64*i)) & (2**64 - 1)
+        def merge(old, new, we):
+            mask = 0
+            for i in range(from_width//8):
+                if (we >> i) & 1:
+                    mask |= 0xff << (8*i)
+            return (old & ~mask) | (new & mask)
 
         def main_generator(dut):
             port = dut.port_from
+            reads = len(dut.rd_to)
             yield from self.ecc_write(port, 0, d0, full)
+            self.assertEqual(len(dut.rd_to) - reads, 0) # Full write: no old-codeword read.
             self.assertEqual((yield from self.ecc_read(port, 0)), d0)
-            # One byte of ECC word 2: the full ECC word 2 is written.
-            yield from self.ecc_write(port, 0, d1, 1 << (2*8 + 3))
-            expected = [word(d1, i) if i == 2 else word(d0, i) for i in range(words)]
-            self.assertEqual((yield from self.ecc_read(port, 0)), sum(w << (64*i) for i, w in enumerate(expected)))
-            # ECC words 0 and 7 fully enabled.
-            yield from self.ecc_write(port, 0, d2, 0xff | (0xff << 56))
-            expected = [word(d2, i) if i in [0, 7] else w for i, w in enumerate(expected)]
-            self.assertEqual((yield from self.ecc_read(port, 0)), sum(w << (64*i) for i, w in enumerate(expected)))
+            # One byte of ECC word 2: only that data byte changes.
+            reads = len(dut.rd_to)
+            we = 1 << (2*8 + 3)
+            yield from self.ecc_write(port, 0, d1, we)
+            self.assertEqual(len(dut.rd_to) - reads, 1) # One old-codeword read.
+            expected = merge(d0, d1, we)
+            self.assertEqual((yield from self.ecc_read(port, 0)), expected)
+            # ECC words 0 and 7 fully enabled: no read-modify-write needed.
+            reads = len(dut.rd_to)
+            we = 0xff | (0xff << 56)
+            yield from self.ecc_write(port, 0, d2, we)
+            self.assertEqual(len(dut.rd_to) - reads, 0)
+            expected = merge(expected, d2, we)
+            self.assertEqual((yield from self.ecc_read(port, 0)), expected)
 
         run_simulation(dut, [main_generator(dut)] + dut.generators)
         self.assertEqual(dut.we_to, [

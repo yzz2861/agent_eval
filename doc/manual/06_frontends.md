@@ -265,13 +265,16 @@ The table below compares it with the DFI ECC of the core ([DFI ECC](#arch-dfi-ec
 | Memory | Any width | 72 bits per 64 data bits |
 | Scope | One port | Every port of the core |
 | Cost | Capacity and bandwidth of the check bits | The ECC byte lane of the memory |
-| Partial writes | Not supported within an ECC word | Not supported within a 64-bit word |
+| Partial writes | Read-modify-write (one extra read) | Not supported within a 64-bit word |
 | Registers | `enable`, `clear`, `sec_errors`, `ded_errors` | `enable`, `clear`, `sec`, `ded` |
 
 `with_error_injection` adds an 8-bit `flip` register that inverts the low 8 bits of each written
-codeword, to test the correction. `with_we_error_detection` adds `we_errors`, which counts writes with partial byte
-enables. The generator `ecc` option of a port builds this frontend; on an AXI port it also turns on
-read-modify-write.
+codeword, to test the correction. `with_we_error_detection` adds `we_errors`, which counts writes
+with partial byte enables. A partial write reads the old codeword once, corrects it, merges only the
+enabled bytes and writes the complete codeword back. If the old codeword has an uncorrectable
+double-bit error the write is aborted and `rmw_error` pulses; `done` pulses at the end of every
+write, `rmw_done` only for a successful read-modify-write. The generator `ecc` option of a port
+builds this frontend; on an AXI port it also turns on the bridge's read-modify-write.
 
 ## In the code {#fe-code}
 

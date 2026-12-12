@@ -119,8 +119,8 @@ the default only when present. Two more keys add the DFI ECC of the core:
 | `base` | required (`fifo`) | Base address of the FIFO in the DRAM, in bytes |
 | `depth` | required (`fifo`) | Depth of the FIFO, in bytes |
 
-An AXI port with `ecc` also gets a read-modify-write for the partial writes. A port that only issues
-FIXED and INCR bursts can set `with_wrap: False`, which saves about 180 LUTs.
+An AXI port with `ecc` also gets the bridge's read-modify-write for the partial writes. A port that
+only issues FIXED and INCR bursts can set `with_wrap: False`, which saves about 180 LUTs.
 
 ## Controller settings {#opt-controller}
 
