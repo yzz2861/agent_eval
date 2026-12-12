@@ -38,17 +38,35 @@ RS232_START = 0
 RS232_STOP  = 1
 
 class RS232ClkPhaseAccum(LiteXModule):
-    def __init__(self, tuning_word, mode="tx"):
+    def __init__(self, tuning_word, mode="tx", hold=None):
         if mode not in ["tx", "rx"]:
             raise ValueError("Unsupported RS232 clock phase accumulator mode: {}.".format(mode))
         self.enable = Signal()
         self.tick   = Signal()
+        self.hold   = Signal()
 
         # # #
 
-        phase = Signal(32, reset_less=True)
-        self.sync += Cat(phase, self.tick).eq(tuning_word if mode == "tx" else 2**31)
-        self.sync += If(self.enable, Cat(phase, self.tick).eq(phase + tuning_word))
+        self.comb += self.hold.eq(hold if hold is not None else 0)
+        hold_d = Signal()
+        self.sync += hold_d.eq(self.hold)
+
+        # Hold the tuning word for the duration of a frame: a baudrate update
+        # is only taken into account while the accumulator is disabled, i.e.
+        # between frames.  This keeps every bit of a frame at the rate that
+        # was active when its start bit began.
+        phase      = Signal(32, reset_less=True)
+        frame_word = Signal(32, reset_less=True)
+        self.sync += If(self.enable,
+            Cat(phase, self.tick).eq(phase + frame_word)
+        ).Else(
+            Cat(phase, self.tick).eq(tuning_word if mode == "tx" else 2**31),
+            # Capture the word on the first hold cycle (the start edge) and
+            # keep it until the line is idle again.
+            If(~(self.hold & hold_d),
+                frame_word.eq(tuning_word),
+            ),
+        )
 
 
 class RS232PHYTX(LiteXModule):
@@ -68,6 +86,9 @@ class RS232PHYTX(LiteXModule):
         # FSM
         self.fsm = fsm = FSM(reset_state="IDLE")
         fsm.act("IDLE",
+            # Keep the sink unacknowledged and the accumulator disabled until a frame starts.
+            sink.ready.eq(0),
+            clk_phase_accum.enable.eq(0),
             # Reset Count and set TX to Idle.
             NextValue(count,   0),
             NextValue(pads.tx, RS232_IDLE),
@@ -79,7 +100,8 @@ class RS232PHYTX(LiteXModule):
             )
         )
         fsm.act("RUN",
-            # Enable Clock Phase Accumulator.
+            # Enable Clock Phase Accumulator and acknowledge the sink when the frame is done.
+            sink.ready.eq(0),
             clk_phase_accum.enable.eq(1),
             # On Clock Phase Accumulator tick:
             If(clk_phase_accum.tick,
@@ -111,7 +133,10 @@ class RS232PHYRX(LiteXModule):
         count = Signal(4, reset_less=True)
 
         # Clock Phase Accumulator.
-        self.clk_phase_accum = clk_phase_accum = RS232ClkPhaseAccum(tuning_word, mode="rx")
+        # Freeze the frame rate as soon as the start edge is visible on the
+        # line, before it propagates through the RX synchronizer.
+        self.clk_phase_accum = clk_phase_accum = RS232ClkPhaseAccum(tuning_word, mode="rx",
+            hold=(pads.rx == RS232_START))
 
         # Resynchronize pads.rx and generate delayed version.
         rx   = Signal()
@@ -122,6 +147,12 @@ class RS232PHYRX(LiteXModule):
         # FSM
         self.fsm = fsm = FSM(reset_state="IDLE")
         fsm.act("IDLE",
+            # Keep the source invalid and the accumulator disabled until a start bit is seen.
+            source.valid.eq(0),
+            source.data.eq(0),
+            self.framing_error.eq(0),
+            self.overflow.eq(0),
+            clk_phase_accum.enable.eq(0),
             # Reset Count.
             NextValue(count, 0),
             # Wait for RX Start bit.
@@ -130,7 +161,11 @@ class RS232PHYRX(LiteXModule):
             )
         )
         fsm.act("RUN",
-            # Enable Clock Phase Accumulator.
+            # Keep the source invalid and enable Clock Phase Accumulator until the frame is done.
+            source.valid.eq(0),
+            source.data.eq(0),
+            self.framing_error.eq(0),
+            self.overflow.eq(0),
             clk_phase_accum.enable.eq(1),
             # On Clock Phase Accumulator tick:
             If(clk_phase_accum.tick,
