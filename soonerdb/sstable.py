@@ -1,3 +1,4 @@
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -6,13 +7,31 @@ from .memtable import MemTable
 from .merge import merge_iterables
 
 
+SEQUENCE_PATTERN = re.compile(r"^sst_([0-9]+)\.dat$")
+SEQUENCE_WIDTH = 20
+
+
+def segment_sequence(path):
+    match = SEQUENCE_PATTERN.match(Path(path).name)
+    return int(match.group(1)) if match else None
+
+
 class SSTable:
 
-    def __init__(self, path, memtable: MemTable = None):
+    def __init__(self, path, memtable: MemTable = None, sequence=None):
         self.path = Path(path)
+        self.sequence = sequence
         if self.path.is_dir():
-            when = datetime.utcnow().isoformat().replace(':', '_')
-            self.path = self.path / f'sst_{when}.dat'
+            if self.sequence is None:
+                when = datetime.utcnow().isoformat().replace(':', '_')
+                self.path = self.path / f'sst_{when}.dat'
+            else:
+                self.path = self.path / f'sst_{self.sequence:0{SEQUENCE_WIDTH}d}.dat'
+
+            if sequence is None:
+                self.sequence = segment_sequence(self.path)
+        elif self.sequence is None:
+            self.sequence = segment_sequence(self.path)
 
         self.index_path = self.path.with_name(self.path.name + '.index')
         self.search_index = MemTable()

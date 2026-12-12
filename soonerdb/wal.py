@@ -1,3 +1,5 @@
+import os
+
 from .io import write_pair, read_pairs
 
 
@@ -11,11 +13,16 @@ class WAL:
         self.wal = open(path, 'ab+')
 
     def __del__(self):
-        self.wal.close()
+        self.close()
+
+    def close(self):
+        if not self.wal.closed:
+            self.wal.close()
 
     def set(self, key, value):
         write_pair(self.wal.write, key, value)
         self.wal.flush()
+        os.fsync(self.wal.fileno())
 
     def restore(self, memtable):
         self.wal.seek(0)
@@ -25,3 +32,4 @@ class WAL:
 
     def clear(self):
         self.wal.truncate(0)
+        self.wal.seek(0)
