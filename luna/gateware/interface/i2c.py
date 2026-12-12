@@ -40,12 +40,14 @@ class I2CRegisterInterface(Elaboratable):
         I: write_data[8]     -- data to be written during a register write
 
     """
-    def __init__(self, pads, *, period_cyc, address, clk_stretch=False, data_bytes=1):
+    def __init__(self, pads, *, period_cyc, address, clk_stretch=False,
+                 stretch_timeout_cyc=64, data_bytes=1):
 
         self.pads          = pads
         self.period_cyc    = period_cyc
         self.dev_address   = address
         self.clk_stretch   = clk_stretch
+        self.stretch_timeout_cyc = stretch_timeout_cyc
 
         # I/O ports
 
@@ -59,6 +61,7 @@ class I2CRegisterInterface(Elaboratable):
 
         self.write_request = Signal()
         self.write_data    = Signal(8 * data_bytes)
+        self.timeout       = Signal()
 
     def elaborate(self, platform):
         m = Module()
@@ -70,8 +73,14 @@ class I2CRegisterInterface(Elaboratable):
         is_write        = Signal(reset_less=True)
 
         # I2C initiator (low level manager) and default signal values
-        m.submodules.i2c = i2c = I2CInitiator(pads=self.pads, period_cyc=self.period_cyc, clk_stretch=self.clk_stretch)
+        m.submodules.i2c = i2c = I2CInitiator(
+            pads=self.pads,
+            period_cyc=self.period_cyc,
+            clk_stretch=self.clk_stretch,
+            stretch_timeout_cyc=self.stretch_timeout_cyc,
+        )
         m.d.comb += [
+            self.timeout.eq(i2c.timeout),
             i2c.start .eq(0),
             i2c.write .eq(0),
             i2c.read  .eq(0),
@@ -98,8 +107,11 @@ class I2CRegisterInterface(Elaboratable):
             # Common device and register address handling
             with m.State('START'):
                 with m.If(~i2c.busy):
-                    m.d.comb += i2c.start.eq(1)
-                    m.next = 'SEND_DEV_ADDRESS'
+                    with m.If(i2c.timeout):
+                        m.next = "TIMEOUT"
+                    with m.Else():
+                        m.d.comb += i2c.start.eq(1)
+                        m.next = 'SEND_DEV_ADDRESS'
 
             with m.State("SEND_DEV_ADDRESS"):
                 with m.If(~i2c.busy):
@@ -111,7 +123,9 @@ class I2CRegisterInterface(Elaboratable):
 
             with m.State("ACK_DEV_ADDRESS"):
                 with m.If(~i2c.busy):
-                    with m.If(i2c.ack_o):  # dev address asserted
+                    with m.If(i2c.timeout):
+                        m.next = "TIMEOUT"
+                    with m.Elif(i2c.ack_o):  # dev address asserted
                         m.next = "SEND_REG_ADDRESS"
                     with m.Else():
                         m.next = "ABORT"
@@ -126,7 +140,9 @@ class I2CRegisterInterface(Elaboratable):
 
             with m.State("ACK_REG_ADDRESS"):
                 with m.If(~i2c.busy):
-                    with m.If(~i2c.ack_o):
+                    with m.If(i2c.timeout):
+                        m.next = "TIMEOUT"
+                    with m.Elif(~i2c.ack_o):
                         m.next = "ABORT"   # register address not asserted
                     with m.Elif(rem_bytes == 0):
                         m.next = "FINISH"  # 0-byte read/write
@@ -154,7 +170,9 @@ class I2CRegisterInterface(Elaboratable):
             
             with m.State("WR_ACK_VALUE"):
                 with m.If(~i2c.busy):
-                    with m.If(~i2c.ack_o):
+                    with m.If(i2c.timeout):
+                        m.next = "TIMEOUT"
+                    with m.Elif(~i2c.ack_o):
                         m.next = "ABORT"
                     with m.Elif(rem_bytes == 0):
                         m.next = "FINISH"
@@ -168,8 +186,11 @@ class I2CRegisterInterface(Elaboratable):
 
             with m.State('RD_START'):
                 with m.If(~i2c.busy):
-                    m.d.comb += i2c.start.eq(1)
-                    m.next = 'RD_SEND_DEV_ADDRESS'
+                    with m.If(i2c.timeout):
+                        m.next = "TIMEOUT"
+                    with m.Else():
+                        m.d.comb += i2c.start.eq(1)
+                        m.next = 'RD_SEND_DEV_ADDRESS'
 
             with m.State("RD_SEND_DEV_ADDRESS"):
                 with m.If(~i2c.busy):
@@ -181,7 +202,9 @@ class I2CRegisterInterface(Elaboratable):
 
             with m.State("RD_ACK_DEV_ADDRESS"):
                 with m.If(~i2c.busy):
-                    with m.If(i2c.ack_o):  # dev address asserted
+                    with m.If(i2c.timeout):
+                        m.next = "TIMEOUT"
+                    with m.Elif(i2c.ack_o):  # dev address asserted
                         m.next = "RD_RECV_VALUE"
                     with m.Else():
                         m.next = "ABORT"
@@ -197,27 +220,36 @@ class I2CRegisterInterface(Elaboratable):
 
             with m.State("RD_WAIT_VALUE"):
                 with m.If(~i2c.busy):
-                    m.d.sync += current_read.eq((current_read << 8) | i2c.data_o)
-                    with m.If(rem_bytes == 0):
-                        m.d.sync += self.read_data.eq((current_read << 8) | i2c.data_o)
-                        m.next = "FINISH"
+                    with m.If(i2c.timeout):
+                        m.next = "TIMEOUT"
                     with m.Else():
-                        m.next = "RD_RECV_VALUE"
+                        m.d.sync += current_read.eq((current_read << 8) | i2c.data_o)
+                        with m.If(rem_bytes == 0):
+                            m.d.sync += self.read_data.eq((current_read << 8) | i2c.data_o)
+                            m.next = "FINISH"
+                        with m.Else():
+                            m.next = "RD_RECV_VALUE"
 
             # Common "exit" states that return to idle
             # FINISH asserts "done" to tell the transfer was done successfully
             with m.State("FINISH"):
                 with m.If(~i2c.busy):
-                    m.d.comb += [
-                        i2c.stop .eq(1),
-                        self.done.eq(1),
-                    ]
-                    m.next = "IDLE"
+                    with m.If(i2c.timeout):
+                        m.next = "TIMEOUT"
+                    with m.Else():
+                        m.d.comb += [
+                            i2c.stop .eq(1),
+                            self.done.eq(1),
+                        ]
+                        m.next = "IDLE"
             
             with m.State("ABORT"):
                 with m.If(~i2c.busy):
                     m.d.comb += i2c.stop .eq(1)
                     m.next = "IDLE"
+
+            with m.State("TIMEOUT"):
+                m.next = "IDLE"
 
         return m
 
@@ -231,6 +263,7 @@ class I2CBusDriver(Elaboratable):
         self.sda_t  = pads.sda_t if hasattr(pads, "sda_t") else pads.sda
 
         self.scl_i  = Signal()
+        self.scl_raw = Signal(init=1)
         self.scl_o  = Signal(init=1)
         self.sda_i  = Signal()
         self.sda_o  = Signal(init=1)
@@ -255,6 +288,7 @@ class I2CBusDriver(Elaboratable):
             m.d.comb += [
                 self.scl_t.o  .eq(0),
                 self.scl_t.oe .eq(~self.scl_o),
+                self.scl_raw  .eq(self.scl_t.i),
             ]
             m.submodules += FFSynchronizer(self.scl_t.i, self.scl_i, init=1)
         else:
@@ -262,6 +296,7 @@ class I2CBusDriver(Elaboratable):
             m.d.comb += [
                 self.scl_t.o  .eq(self.scl_o),
                 self.scl_i    .eq(self.scl_o),
+                self.scl_raw  .eq(self.scl_o),
             ]
 
         # Additional signals for bus state detection
@@ -295,6 +330,11 @@ class I2CInitiator(Elaboratable):
         If true, SCL will be monitored for devices stretching the clock. Otherwise,
         only internally generated SCL is considered.
     :type clk_stretch: bool
+    :param stretch_timeout_cyc:
+        Maximum number of system clock cycles SCL may remain low after this initiator
+        releases its open-drain output. Timeout releases both bus lines and returns to
+        idle without generating a STOP condition. Set to 0 or None to disable timeout.
+    :type stretch_timeout_cyc: int
 
     :attr busy:
         Busy flag. Low if the state machine is idle, high otherwise.
@@ -321,11 +361,22 @@ class I2CInitiator(Elaboratable):
         Received data octet.
     :attr ack_i:
         Acknowledge bit to be transmitted. Latched immediately after ``read`` is asserted.
+    :attr timeout:
+        Sticky status flag. Set when clock stretching exceeds the configured limit, and
+        cleared when a new start, read, or write command is accepted.
     """
-    def __init__(self, pads, period_cyc, clk_stretch=True):
+    def __init__(self, pads, period_cyc, clk_stretch=True,
+                 stretch_timeout_cyc=64, *, stretch_timeout=None):
+        if stretch_timeout is not None:
+            stretch_timeout_cyc = stretch_timeout
+        if stretch_timeout_cyc is None:
+            stretch_timeout_cyc = 0
+
         self.bus         = I2CBusDriver(pads)
         self.period_cyc  = int(period_cyc)
         self.clk_stretch = clk_stretch
+        self.stretch_timeout_cyc = max(0, int(stretch_timeout_cyc))
+        self.stretch_timeout_enabled = self.stretch_timeout_cyc != 0
 
         self.busy   = Signal(init=1)
         self.start  = Signal()
@@ -336,6 +387,7 @@ class I2CInitiator(Elaboratable):
         self.write  = Signal()
         self.data_o = Signal(8)
         self.ack_i  = Signal()
+        self.timeout = Signal()
 
     def elaborate(self, platform):
         m = Module()
@@ -344,13 +396,29 @@ class I2CInitiator(Elaboratable):
 
         timer = Signal(range(self.period_cyc))
         stb   = Signal()
+        stretch_timer = Signal(range(max(1, self.stretch_timeout_cyc) + 1))
+        scl_held_low  = Signal()
+        stretch_timed_out = Signal()
 
         with m.If((timer == 0) | ~self.busy):
             m.d.sync += timer.eq(self.period_cyc // 4)
-        with m.Elif((not self.clk_stretch) | (bus.scl_o == bus.scl_i)):
+        with m.Elif((not self.clk_stretch) | (bus.scl_o == bus.scl_raw)):
             m.d.sync += timer.eq(timer - 1)
 
         m.d.comb += stb.eq(timer == 0)
+        m.d.comb += [
+            scl_held_low.eq(self.clk_stretch & (bus.scl_o == 1) & (bus.scl_raw == 0)),
+        ]
+        with m.If(self.stretch_timeout_enabled):
+            m.d.comb += stretch_timed_out.eq(stretch_timer == (self.stretch_timeout_cyc - 1))
+        with m.Else():
+            m.d.comb += stretch_timed_out.eq(0)
+
+        with m.If(scl_held_low):
+            with m.If(~stretch_timed_out):
+                m.d.sync += stretch_timer.eq(stretch_timer + 1)
+        with m.Else():
+            m.d.sync += stretch_timer.eq(0)
 
         bitno   = Signal(range(8))
         r_shreg = Signal(8)
@@ -371,7 +439,16 @@ class I2CInitiator(Elaboratable):
                     with m.If(stb):
                         m.d.sync += self.bus.scl_o.eq(1)
                     with m.Elif(self.bus.scl_o == 1):
-                        with m.If((not self.clk_stretch) | (self.bus.scl_i == 1)):
+                        with m.If(stretch_timed_out):
+                            m.d.sync += [
+                                self.bus.scl_o.eq(1),
+                                self.bus.sda_o.eq(1),
+                                self.busy.eq(0),
+                                self.timeout.eq(1),
+                                self.ack_o.eq(0),
+                            ]
+                            m.next = "IDLE"
+                        with m.Elif((not self.clk_stretch) | (self.bus.scl_raw == 1)):
                             m.next = next_state
                             m.d.sync += exprs
 
@@ -387,6 +464,7 @@ class I2CInitiator(Elaboratable):
             with m.State("IDLE"):
                 m.d.sync += self.busy.eq(1)
                 with m.If(self.start):
+                    m.d.sync += self.timeout.eq(0)
                     with m.If(bus.scl_i & bus.sda_i):
                         m.next = "START-SDA-L"
                     with m.Elif(~bus.scl_i):
@@ -401,10 +479,17 @@ class I2CInitiator(Elaboratable):
                     with m.Elif(bus.scl_i):
                         m.next = "STOP-SCL-L"
                 with m.Elif(self.write):
-                    m.d.sync += w_shreg.eq(self.data_i)
+                    m.d.sync += [
+                        w_shreg.eq(self.data_i),
+                        self.timeout.eq(0),
+                        self.ack_o.eq(0),
+                    ]
                     m.next = "WRITE-DATA-SCL-L"
                 with m.Elif(self.read):
-                    m.d.sync += r_ack.eq(self.ack_i)
+                    m.d.sync += [
+                        r_ack.eq(self.ack_i),
+                        self.timeout.eq(0),
+                    ]
                     m.next = "READ-DATA-SCL-L"
                 with m.Else():
                     m.d.sync += self.busy.eq(0)
@@ -471,4 +556,3 @@ class I2CInitiator(Elaboratable):
             stb_x("READ-ACK-SDA-N", "IDLE")
 
         return m
-
