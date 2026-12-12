@@ -1,0 +1,9 @@
+# Synthesize the line-aware chroma expander and run Yosys checks.
+# Run from the repository root: yosys -s synth/line_chroma_expander.ys
+
+read_verilog rtl/line_chroma_expander.v
+hierarchy -check -top line_chroma_expander
+synth -top line_chroma_expander
+stat -width
+check
+write_verilog -noexpr -noattr build/line_chroma_expander_synth.v
