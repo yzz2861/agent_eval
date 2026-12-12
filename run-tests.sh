@@ -12,6 +12,8 @@ python3 -m unittest amlib.io.spi.SPIRegisterInterfaceTest
 python3 -m unittest amlib.io.i2s.I2STransmitterTest
 python3 -m unittest amlib.io.i2s.I2SLoopbackTest
 python3 -m unittest amlib.io.max7219.SerialLEDArrayTest
+python3 -m unittest amlib.io.ws2812.WS2812Timing8MHzTest
+python3 -m unittest amlib.io.ws2812.WS2812Timing12MHzTest
 python3 -m unittest amlib.io.led.NumberToBitBarTest
 
 python3 -m unittest amlib.dsp.fixedpointfirfilter.FixedPointFIRFilterTest
@@ -36,4 +38,3 @@ python3 -m unittest amlib.utils.dividingcounter.DividingCounterTest
 python3 -m unittest amlib.utils.edgetopulse.EdgeToPulseTest
 python3 -m unittest amlib.utils.timer.TimerTest
 python3 -m unittest amlib.utils.fifo.TransactionalizedFIFOTest
-
