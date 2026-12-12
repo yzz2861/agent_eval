@@ -10,4 +10,4 @@ The :mod:`amaranth.lib.cdc` module provides building blocks for transferring dat
 .. autoclass:: AsyncFFSynchronizer()
 .. autoclass:: ResetSynchronizer()
 .. autoclass:: PulseSynchronizer()
-
+.. autoclass:: EventSynchronizer()

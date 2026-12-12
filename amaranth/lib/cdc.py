@@ -4,7 +4,8 @@ from .. import *
 from ..hdl._ir import RequirePosedge
 
 
-__all__ = ["FFSynchronizer", "AsyncFFSynchronizer", "ResetSynchronizer", "PulseSynchronizer"]
+__all__ = ["FFSynchronizer", "AsyncFFSynchronizer", "ResetSynchronizer", "PulseSynchronizer",
+           "EventSynchronizer"]
 
 
 def _check_stages(stages):
@@ -13,6 +14,15 @@ def _check_stages(stages):
                         .format(stages))
     if stages < 2:
         raise ValueError("Synchronization stage count may not safely be less than 2")
+
+
+def _check_depth(depth):
+    if not isinstance(depth, int) or depth < 1:
+        raise TypeError("Event queue depth must be a positive integer, not {!r}"
+                        .format(depth))
+    if depth & (depth - 1):
+        raise ValueError("Event queue depth must be a power of two, not {!r}"
+                         .format(depth))
 
 
 class FFSynchronizer(Elaboratable):
@@ -238,13 +248,113 @@ class ResetSynchronizer(Elaboratable):
                 stages=self._stages, max_input_delay=self._max_input_delay)
 
 
-class PulseSynchronizer(Elaboratable):
-    """A one-clock pulse on the input produces a one-clock pulse on the output.
+def _gray_encode(value):
+    return value ^ value[1:]
 
-    If the output clock is faster than the input clock, then the input may be safely asserted at
-    100% duty cycle. Otherwise, if the clock ratio is ``n``:1, the input may be asserted at most
-    once in every ``n`` input clocks, else pulses may be dropped. Other than this there is
-    no constraint on the ratio of input and output clock frequency.
+
+def _gray_decode(value):
+    rhs = Const(0)
+    out = [None] * len(value)
+    for i in reversed(range(len(value))):
+        rhs = rhs ^ value[i]
+        out[i] = rhs
+    return Cat(*out)
+
+
+class _EventFIFO(Elaboratable):
+    """Bounded queue of unit events, with Gray-coded pointers crossing the domains."""
+    def __init__(self, *, i_domain, o_domain, depth, stages):
+        self._i_domain = i_domain
+        self._o_domain = o_domain
+        self._depth = depth
+        self._stages = stages
+
+        self.w_en = Signal()
+        self.w_rdy = Signal()
+        self.r_en = Signal()
+        self.r_rdy = Signal()
+        self.w_level = Signal(range(depth + 1))
+        self.r_level = Signal(range(depth + 1))
+
+    def elaborate(self, platform):
+        m = Module()
+        ctr_bits = self._depth.bit_length()
+
+        do_write = self.w_en & self.w_rdy
+        do_read = self.r_en & self.r_rdy
+
+        produce_w_bin = Signal(ctr_bits)
+        produce_w_nxt = Signal(ctr_bits)
+        # The counters have one bit more than the address. They wrap at ``2 * depth``, while
+        # the full condition compares the wrap bit (and the Gray-coded pointer below).
+        m.d.comb += produce_w_nxt.eq(Mux(do_write, produce_w_bin + 1, produce_w_bin))
+        m.d[self._i_domain] += produce_w_bin.eq(produce_w_nxt)
+
+        # The read-side counters are reset through the write-domain reset path below, just as
+        # in AsyncFIFO, so that a write-domain reset cannot resurrect stale entries.
+        consume_r_bin = Signal(ctr_bits, reset_less=True)
+        consume_r_nxt = Signal(ctr_bits)
+        m.d.comb += consume_r_nxt.eq(Mux(do_read, consume_r_bin + 1, consume_r_bin))
+        m.d[self._o_domain] += consume_r_bin.eq(consume_r_nxt)
+
+        produce_w_gry = Signal(ctr_bits)
+        produce_r_gry = Signal(ctr_bits)
+        m.submodules.produce_cdc = FFSynchronizer(
+            produce_w_gry, produce_r_gry, o_domain=self._o_domain, stages=self._stages)
+        m.d[self._i_domain] += produce_w_gry.eq(_gray_encode(produce_w_nxt))
+
+        consume_r_gry = Signal(ctr_bits, reset_less=True)
+        consume_w_gry = Signal(ctr_bits)
+        m.submodules.consume_cdc = FFSynchronizer(
+            consume_r_gry, consume_w_gry, o_domain=self._i_domain, stages=self._stages)
+        m.d[self._o_domain] += consume_r_gry.eq(_gray_encode(consume_r_nxt))
+
+        consume_w_bin = Signal(ctr_bits)
+        m.d[self._i_domain] += consume_w_bin.eq(_gray_decode(consume_w_gry))
+        produce_r_bin = _gray_decode(produce_r_gry)
+
+        w_full = Signal()
+        r_empty = Signal()
+        if self._depth == 1:
+            m.d.comb += w_full.eq(produce_w_bin != consume_w_bin)
+        else:
+            m.d.comb += w_full.eq(
+                (produce_w_gry[-1]  != consume_w_gry[-1]) &
+                (produce_w_gry[-2]  != consume_w_gry[-2]) &
+                (produce_w_gry[:-2] == consume_w_gry[:-2]))
+        m.d.comb += r_empty.eq(consume_r_gry == produce_r_gry)
+
+        m.d.comb += [
+            self.w_rdy.eq(~w_full),
+            self.r_rdy.eq(~r_empty),
+            self.w_level.eq(produce_w_bin - consume_w_bin),
+            self.r_level.eq(produce_r_bin - consume_r_bin),
+        ]
+
+        w_rst = ResetSignal(self._i_domain, allow_reset_less=True)
+        r_rst = Signal()
+        m.submodules.rst_cdc = AsyncFFSynchronizer(
+            w_rst, r_rst, o_domain=self._o_domain)
+
+        with m.If(r_rst):
+            m.d.comb += r_empty.eq(1)
+            m.d[self._o_domain] += consume_r_gry.eq(produce_r_gry)
+            m.d[self._o_domain] += consume_r_bin.eq(_gray_decode(produce_r_gry))
+
+        return m
+
+
+class PulseSynchronizer(Elaboratable):
+    """Transfer events between clock domains, preserving bursts in order.
+
+    Each input clock where ``i`` is asserted enqueues one event. Each event produces one output
+    clock where ``o`` is asserted. Up to ``depth`` events may be pending; when the queue is full,
+    ``i_ready`` is deasserted and an event asserted at ``i`` is rejected, which is reported by
+    ``i_overflow``. Rejected events are never delivered at ``o``.
+
+    The output clock may be stopped while events gather in the queue. Once it resumes, the queued
+    events are delivered one per output clock. The input and output clock frequencies need not
+    have any particular ratio.
 
     Parameters
     ----------
@@ -254,29 +364,136 @@ class PulseSynchronizer(Elaboratable):
         Name of output clock domain.
     stages : int, >=2
         Number of synchronization stages between input and output. The lowest safe number is 2,
-        with higher numbers reducing MTBF further, at the cost of increased deassertion latency.
+        with higher numbers reducing MTBF further, at the cost of increased latency.
+    depth : int, power of two, >=1
+        Maximum number of pending events. The default of 4 is sufficient for a burst of four
+        events while the output clock is stopped.
+
+    Attributes
+    ----------
+    i : Signal(1), in
+        Event input. Assert for one input clock to enqueue an event.
+    o : Signal(1), out
+        Event output. Asserted for one output clock per delivered event.
+    i_ready : Signal(1), out
+        Asserted when an event can be accepted on this input clock. This is also available as
+        ``ready``.
+    i_overflow : Signal(1), out
+        Asserted for one input clock after ``i`` is high while ``i_ready`` is low. The event is
+        discarded. This is also available as ``overflow``.
+    full : Signal(1), out
+        Asserted when no more events can be accepted.
+    i_level : Signal(range(depth + 1)), out
+        Number of events queued as seen from the input domain.
     """
-    def __init__(self, i_domain, o_domain, *, stages=2):
+    def __init__(self, i_domain, o_domain, *, stages=2, depth=4):
         _check_stages(stages)
+        _check_depth(depth)
 
         self.i = Signal()
         self.o = Signal()
+        self.i_ready = Signal()
+        self.i_overflow = Signal()
+        self.i_level = Signal(range(depth + 1))
+        self.full = Signal()
 
+        # Common spellings used by FIFO- and stream-facing code.
+        self.ready = self.i_ready
+        self.overflow = self.i_overflow
+        self.o_overflow = self.i_overflow
+        self.level = self.i_level
+
+        self.depth = depth
         self._i_domain = i_domain
         self._o_domain = o_domain
         self._stages = stages
 
     def elaborate(self, platform):
         m = Module()
+        fifo = m.submodules.fifo = _EventFIFO(
+            i_domain=self._i_domain, o_domain=self._o_domain,
+            depth=self.depth, stages=self._stages)
 
-        i_toggle = Signal()
-        o_toggle = Signal()
-        r_toggle = Signal()
-        ff_sync = m.submodules.ff_sync = \
-            FFSynchronizer(i_toggle, o_toggle, o_domain=self._o_domain, stages=self._stages)
+        m.d.comb += [
+            fifo.w_en.eq(self.i),
+            self.i_ready.eq(fifo.w_rdy),
+            self.i_level.eq(fifo.w_level),
+            self.full.eq(~fifo.w_rdy),
+            fifo.r_en.eq(1),
+        ]
+        m.d[self._o_domain] += self.o.eq(fifo.r_rdy)
+        m.d[self._i_domain] += self.i_overflow.eq(self.i & ~fifo.w_rdy)
+        return m
 
-        m.d[self._i_domain] += i_toggle.eq(i_toggle ^ self.i)
-        m.d[self._o_domain] += r_toggle.eq(o_toggle)
-        m.d.comb += self.o.eq(o_toggle ^ r_toggle)
 
+class EventSynchronizer(Elaboratable):
+    """Transfer events between clock domains with ready/valid flow control.
+
+    This is a variant of :class:`PulseSynchronizer` whose output can be stalled. ``o`` remains
+    asserted until the event is accepted by asserting ``o_ready``. At most ``depth`` events are
+    buffered, and an event presented while ``i_ready`` is low is rejected and reported on
+    ``i_overflow``.
+
+    Parameters are the same as for :class:`PulseSynchronizer`. ``o_ready`` initializes high so
+    that a consumer which does not need flow control can leave it unconnected in simulation.
+
+    Attributes
+    ----------
+    i, i_valid : Signal(1), in
+        Event input valid.
+    i_ready : Signal(1), out
+        Asserted when an event can be accepted.
+    i_overflow : Signal(1), out
+        Asserted for one input clock after an event is presented while ``i_ready`` is low.
+    full : Signal(1), out
+        Asserted when no more events can be accepted.
+    i_level : Signal(range(depth + 1)), out
+        Number of queued events as seen from the input domain.
+    o, o_valid : Signal(1), out
+        Event output valid.
+    o_ready : Signal(1), in
+        Event output accepted.
+    o_level : Signal(range(depth + 1)), out
+        Number of queued events as seen from the output domain.
+    """
+    def __init__(self, i_domain, o_domain, *, stages=2, depth=4):
+        _check_stages(stages)
+        _check_depth(depth)
+
+        self.i = Signal()
+        self.o = Signal()
+        self.i_ready = Signal()
+        self.i_overflow = Signal()
+        self.i_level = Signal(range(depth + 1))
+        self.full = Signal()
+        self.o_ready = Signal(init=1)
+        self.o_level = Signal(range(depth + 1))
+
+        self.i_valid = self.i
+        self.o_valid = self.o
+        self.i_rdy = self.i_ready
+        self.ready = self.i_ready
+        self.overflow = self.i_overflow
+
+        self.depth = depth
+        self._i_domain = i_domain
+        self._o_domain = o_domain
+        self._stages = stages
+
+    def elaborate(self, platform):
+        m = Module()
+        fifo = m.submodules.fifo = _EventFIFO(
+            i_domain=self._i_domain, o_domain=self._o_domain,
+            depth=self.depth, stages=self._stages)
+
+        m.d.comb += [
+            fifo.w_en.eq(self.i),
+            self.i_ready.eq(fifo.w_rdy),
+            self.i_level.eq(fifo.w_level),
+            self.full.eq(~fifo.w_rdy),
+            fifo.r_en.eq(fifo.r_rdy & self.o_ready),
+            self.o.eq(fifo.r_rdy),
+            self.o_level.eq(fifo.r_level),
+        ]
+        m.d[self._i_domain] += self.i_overflow.eq(self.i & ~fifo.w_rdy)
         return m
