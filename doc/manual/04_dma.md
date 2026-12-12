@@ -66,9 +66,9 @@ self.comb += self.pcie_dma0.source.connect(my_sink)
 | `with_loopback` | `False` | Loopback plug-in (needs both engines) |
 | `with_synchronizer` | `False` | Synchronizer plug-in (needs both engines) |
 | `with_buffering` | `False` | Buffering plug-in |
-| `buffering_depth` | 2048 | Buffering FIFO size, in bytes, for both directions |
-| `writer_buffering_depth` | none | Writer FIFO size, overrides `buffering_depth` |
-| `reader_buffering_depth` | none | Reader FIFO size, overrides `buffering_depth` |
+| `buffering_depth` | 2048 | Buffering FIFO size in bytes for both directions; converted to whole data words |
+| `writer_buffering_depth` | none | Writer FIFO size in bytes, overrides `buffering_depth` |
+| `reader_buffering_depth` | none | Reader FIFO size in bytes, overrides `buffering_depth` |
 | `with_monitor` | `False` | Overflow and underflow counters on the user streams |
 | `with_status` | `False` | Status writer to host memory (needs both engines) |
 | `status_width` | 32 | Loop status width of the status writer: 32 or 64 |
@@ -246,21 +246,28 @@ The buffering plug-in adds a FIFO in each direction. The link is shared, so the 
 and accept data in bursts; the FIFOs smooth these gaps for user logic that runs at a fixed rate
 and cannot stall. The class is `LitePCIeDMABuffering`.
 
-The FIFO size is fixed at build time, in bytes. Software can lower the usable depth at run time
-with the `depth` field of the control register, to trade latency against margin. The status
-register gives the FIFO level, in bytes as well. Both values count whole beats of the user
-stream; the gateware descriptions of these fields, and so the register reference, call them
-words, but the code works in bytes.
+The FIFO storage size is fixed at build time. The `buffering_depth`,
+`writer_buffering_depth` and `reader_buffering_depth` integration parameters and the generator's
+`dma_buffering` value keep the historical byte-based API; the gateware converts them to whole
+`data_width` beats (for example, 40 bytes at 64 bits is a five-word FIFO). The runtime `depth`
+field and the `level` status field use those same data words, so writing `depth = 5` to a 64-bit
+design limits the usable buffer to five 64-bit words and a later `level` read returns the number
+of queued 64-bit words. Software can lower the usable depth at run time with `depth`, to trade
+latency against margin; the register reset is the build-time capacity in words. A lower limit only
+blocks new enqueues once the current occupancy reaches it; words already in the FIFO are not
+flushed and continue to drain.
 
 | Field | Meaning |
 |--------------|---------------------------------------------------------------------------|
-| `depth` | Usable depth, in bytes, up to the build-time size |
+| `depth` | Usable depth, in `data_width`-bit words, up to the build-time word capacity |
 | `scratch` | 4 bits free for software |
-| `level_mode` | 0: present level; 1: minimum (Reader) or maximum (Writer) since last read |
+| `level_mode` | 0: present level; 1: minimum (Reader) or maximum (Writer) since the last status clear |
 
 In `level_mode` 1, the Reader FIFO reports its lowest level and the Writer FIFO its highest one,
-reset when software writes the status register. They tell how close user logic came to an underflow or an
-overflow. Each FIFO is reset while its engine is disabled.
+latched since the last write to the status register that clears the latch. In instantaneous mode
+the status reports the current FIFO occupancy cycle by cycle. The latches use the same word units
+as `depth`. They tell how close user logic came to an underflow or an overflow. Each FIFO is reset
+while its engine is disabled.
 
 ### Monitor {#dma-monitor}
 

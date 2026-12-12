@@ -255,8 +255,10 @@ can use `last` to end a buffer early. [Scatter-gather DMA](#dma) describes the d
 the plug-ins.
 
 Back-pressure is allowed on both streams. Send data only while `writer.enable` is set: the
-standalone core gates `tready` with it. With buffering, FIFOs of `buffering_depth` bytes sit
-between the streams and the DMA engines, and they are reset while their channel is disabled.
+standalone core gates `tready` with it. With buffering, the build-time `buffering_depth` is in
+bytes and is converted to whole stream words for the FIFO; the runtime `depth` and `level`
+registers count those same words. The FIFOs sit between the streams and the DMA engines and are
+reset while their channel is disabled.
 
 ### Interrupt map {#integ-irq-map}
 

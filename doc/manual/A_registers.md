@@ -307,9 +307,9 @@ Bank `pcie_dma0`.
 | `loopback_enable` | `0x0040` | 1 | rw | DMA Loopback Enable Control. Write ``1`` to enable DMA internal loopback (DMA Reader to DMA Writer). Reset `0x0`. |
 | `synchronizer_` `bypass` | `0x0044` | 1 | rw | Reset `0x0`. |
 | `synchronizer_` `enable` | `0x0048` | 2 | rw | Reset `0x0`. |
-| `buffering_` `reader_fifo_` `control` | `0x004c` | 32 | rw | See the fields below. Reset `0x400`. |
+| `buffering_` `reader_fifo_` `control` | `0x004c` | 32 | rw | See the fields below. Reset `0x80`. |
 | `buffering_` `reader_fifo_` `status` | `0x0050` | 24 | ro | DMA Reader FIFO level (in 64-bit words). |
-| `buffering_` `writer_fifo_` `control` | `0x0054` | 32 | rw | See the fields below. Reset `0x400`. |
+| `buffering_` `writer_fifo_` `control` | `0x0054` | 32 | rw | See the fields below. Reset `0x80`. |
 | `buffering_` `writer_fifo_` `status` | `0x0058` | 24 | ro | DMA Writer FIFO level (in 64-bit words). |
 | `writer_monitor_` `reset` | `0x005c` | 1 | wo | Write strobe. |
 | `writer_monitor_` `latch` | `0x0060` | 1 | wo | Write strobe. |

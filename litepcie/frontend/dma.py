@@ -883,6 +883,12 @@ class LitePCIeDMABuffering(LiteXModule):
     of buffering is needed to make sure the gaps are smoothed and not propagated to user modules.
     """
     def __init__(self, data_width, with_writer, with_reader, writer_depth, reader_depth, dynamic_depth=True):
+        # Build-time depths use the historical byte-based API; CSR depth/level and FIFO occupancy
+        # count whole data words (one ``data_width`` beat).
+        data_width_bytes   = data_width//8
+        writer_depth_words = (writer_depth//data_width_bytes) if writer_depth is not None else 0
+        reader_depth_words = (reader_depth//data_width_bytes) if reader_depth is not None else 0
+
         self.sink        = stream.Endpoint(dma_layout(data_width))
         self.source      = stream.Endpoint(dma_layout(data_width))
 
@@ -894,9 +900,9 @@ class LitePCIeDMABuffering(LiteXModule):
 
         # Reader FIFO Control/Status.
         if with_reader:
-            assert bits_for(reader_depth) < 24
+            assert bits_for(reader_depth_words) <= 24
             self.reader_fifo_control = CSRStorage(fields=[
-                CSRField("depth", offset=0, size=24, reset=reader_depth,
+                CSRField("depth", offset=0, size=24, reset=reader_depth_words,
                     description="DMA Reader FIFO depth (in {}-bit words).".format(data_width)),
                 CSRField("scratch",    offset=24, size=4, description="Software Scratchpad."),
                 CSRField("level_mode", offset=31, values=[
@@ -911,9 +917,9 @@ class LitePCIeDMABuffering(LiteXModule):
 
         # Writer FIFO Control/Status.
         if with_writer:
-            assert bits_for(writer_depth) < 24
+            assert bits_for(writer_depth_words) <= 24
             self.writer_fifo_control = CSRStorage(fields=[
-                CSRField("depth", offset=0, size=24, reset=writer_depth,
+                CSRField("depth", offset=0, size=24, reset=writer_depth_words,
                     description="DMA Writer FIFO depth (in {}-bit words).".format(data_width)),
                 CSRField("scratch",    offset=24, size=4, description="Software Scratchpad."),
                 CSRField("level_mode", offset=31, values=[
@@ -928,69 +934,82 @@ class LitePCIeDMABuffering(LiteXModule):
 
         # # #
 
-        depth_shift = log2_int(data_width//8)
-
         # Reader FIFO.
         if with_reader:
-            reader_fifo = ResetInserter()(SyncFIFO(dma_layout(data_width), reader_depth//(data_width//8), buffered=True))
+            reader_fifo = ResetInserter()(SyncFIFO(dma_layout(data_width), reader_depth_words, buffered=True))
             self.submodules += reader_fifo
+
+            reader_depth_ok = (reader_fifo.level < self.reader_fifo_control.fields.depth) if dynamic_depth else 1
+
             self.comb += [
                 reader_fifo.reset.eq(~self.reader_enable),
-                # Connect Reader Sink to Reader FIFO when Level < Configured Depth.
+                # Gate only new writes; words already in the FIFO are preserved.
                 self.sink.connect(reader_fifo.sink, omit={"valid", "ready"}),
-                If((reader_fifo.level < self.reader_fifo_control.fields.depth[depth_shift:]) | (not dynamic_depth),
-                    self.sink.connect(reader_fifo.sink, keep={"valid", "ready"})
-                ),
+                reader_fifo.sink.valid.eq(self.sink.valid & reader_depth_ok),
+                self.sink.ready.eq(reader_fifo.sink.ready & reader_depth_ok),
                 # Connect Reader FIFO to Reader Source.
                 reader_fifo.source.connect(self.next_source),
             ]
 
             # Store Min.
             reader_fifo_level_min = Signal.like(reader_fifo.level)
-            self.sync += If(reader_fifo.level < reader_fifo_level_min, reader_fifo_level_min.eq(reader_fifo.level))
-            # Clear on Status write or when in Instantaneous mode.
-            reader_fifo_level_clr = (self.reader_fifo_status.wr_stb | (self.reader_fifo_control.fields.level_mode == 0))
-            self.sync += If(reader_fifo_level_clr, reader_fifo_level_min.eq(2**len(reader_fifo_level_min)-1))
+            reader_fifo_level_clear = self.reader_fifo_status.wr_stb
+            reader_fifo_level_min_max = (1 << len(reader_fifo_level_min)) - 1
+
+            self.sync += [
+                If(reader_fifo_level_clear,
+                    reader_fifo_level_min.eq(reader_fifo_level_min_max)
+                ).Elif(reader_fifo.level < reader_fifo_level_min,
+                    reader_fifo_level_min.eq(reader_fifo.level)
+                )
+            ]
             # Return Reader FIFO level.
             self.comb += [
                 # Instantaneous.
                 If(self.reader_fifo_control.fields.level_mode == 0,
-                    self.reader_fifo_status.fields.level[depth_shift:].eq(reader_fifo.level)
+                    self.reader_fifo_status.fields.level.eq(reader_fifo.level)
                 # Min.
                 ).Else(
-                    self.reader_fifo_status.fields.level[depth_shift:].eq(reader_fifo_level_min)
+                    self.reader_fifo_status.fields.level.eq(reader_fifo_level_min)
                 )
             ]
 
         # Writer FIFO.
         if with_writer:
-            writer_fifo = ResetInserter()(SyncFIFO(dma_layout(data_width), writer_depth//(data_width//8), buffered=True))
+            writer_fifo = ResetInserter()(SyncFIFO(dma_layout(data_width), writer_depth_words, buffered=True))
             self.submodules += writer_fifo
+
+            writer_depth_ok = (writer_fifo.level < self.writer_fifo_control.fields.depth) if dynamic_depth else 1
+
             self.comb += [
                 writer_fifo.reset.eq(~self.writer_enable),
-                # Connect Writer Sink to Writer FIFO when Level < Configured Depth.
+                # Gate only new writes; words already in the FIFO are preserved.
                 self.next_sink.connect(writer_fifo.sink, omit={"valid", "ready"}),
-                If((writer_fifo.level < self.writer_fifo_control.fields.depth[depth_shift:]) | (not dynamic_depth),
-                    self.next_sink.connect(writer_fifo.sink, keep={"valid", "ready"})
-                ),
+                writer_fifo.sink.valid.eq(self.next_sink.valid & writer_depth_ok),
+                self.next_sink.ready.eq(writer_fifo.sink.ready & writer_depth_ok),
                 # Connect Writer FIFO to Writer Source.
                 writer_fifo.source.connect(self.source),
             ]
 
             # Store Max.
             writer_fifo_level_max = Signal.like(writer_fifo.level)
-            self.sync += If(writer_fifo.level > writer_fifo_level_max, writer_fifo_level_max.eq(writer_fifo.level))
-            # Clear on Status write or when in Instantaneous mode.
-            writer_fifo_level_clr = (self.writer_fifo_status.wr_stb | (self.writer_fifo_control.fields.level_mode == 0))
-            self.sync += If(writer_fifo_level_clr, writer_fifo_level_max.eq(0))
+            writer_fifo_level_clear = self.writer_fifo_status.wr_stb
+
+            self.sync += [
+                If(writer_fifo_level_clear,
+                    writer_fifo_level_max.eq(0)
+                ).Elif(writer_fifo.level > writer_fifo_level_max,
+                    writer_fifo_level_max.eq(writer_fifo.level)
+                )
+            ]
             # Return Writer FIFO level.
             self.comb += [
                 # Instantaneous.
                 If(self.writer_fifo_control.fields.level_mode == 0,
-                    self.writer_fifo_status.fields.level[depth_shift:].eq(writer_fifo.level)
+                    self.writer_fifo_status.fields.level.eq(writer_fifo.level)
                 # Min.
                 ).Else(
-                    self.writer_fifo_status.fields.level[depth_shift:].eq(writer_fifo_level_max)
+                    self.writer_fifo_status.fields.level.eq(writer_fifo_level_max)
                 )
             ]
 

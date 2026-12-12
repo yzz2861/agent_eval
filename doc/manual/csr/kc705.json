@@ -263,7 +263,7 @@
       "description": "DMA Reader FIFO depth (in 128-bit words).",
       "name": "depth",
       "offset": 0,
-      "reset": 1024,
+      "reset": 64,
       "size": 24,
       "values": []
      },
@@ -295,7 +295,7 @@
     ],
     "name": "buffering_reader_fifo_control",
     "offset": 68,
-    "reset": 1024,
+    "reset": 64,
     "size": 32
    },
    {
@@ -324,7 +324,7 @@
       "description": "DMA Writer FIFO depth (in 128-bit words).",
       "name": "depth",
       "offset": 0,
-      "reset": 1024,
+      "reset": 64,
       "size": 24,
       "values": []
      },
@@ -356,7 +356,7 @@
     ],
     "name": "buffering_writer_fifo_control",
     "offset": 76,
-    "reset": 1024,
+    "reset": 64,
     "size": 32
    },
    {
