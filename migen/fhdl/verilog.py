@@ -56,6 +56,10 @@ def _printexpr(ns, node):
         return _printconstant(node)
     elif isinstance(node, Signal):
         return ns.get_name(node), node.signed
+    elif isinstance(node, ClockSignal):
+        clock_domain = next(cd for cd in ns.clock_domains
+                            if cd.name == node.cd)
+        return ns.get_name(clock_domain.clk), False
     elif isinstance(node, _Operator):
         arity = len(node.operands)
         r1, s1 = _printexpr(ns, node.operands[0])

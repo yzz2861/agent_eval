@@ -295,7 +295,9 @@ class Memory(Special):
       clock_domain="sys"):
         if we_granularity >= self.width:
             we_granularity = 0
-        adr = Signal(max=self.depth)
+        # A depth of 1 only has address 0; Signal(max=1) would assert, so
+        # use a single-bit address that is held at zero by the user logic.
+        adr = Signal() if self.depth == 1 else Signal(max=self.depth)
         if read_capable:
             dat_r = Signal(self.width)
         else:
@@ -319,12 +321,26 @@ class Memory(Special):
         self.ports.append(mp)
         return mp
 
+    def iter_expressions(self):
+        for port in self.ports:
+            yield from port.iter_expressions()
+
+    def list_clock_domains(self):
+        r = set()
+        for port in self.ports:
+            r |= Special.list_clock_domains(port)
+        return r
+
     @staticmethod
     def emit_verilog(memory, ns, add_data_file):
         r = ""
         def gn(e):
             if isinstance(e, Memory):
                 return ns.get_name(e)
+            elif isinstance(e, ClockSignal):
+                clock_domain = next(cd for cd in ns.clock_domains
+                                    if cd.name == e.cd)
+                return ns.get_name(clock_domain.clk)
             else:
                 return verilog_printexpr(ns, e)[0]
         adrbits = bits_for(memory.depth-1)

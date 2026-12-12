@@ -85,8 +85,11 @@ class MemoryToArray(ModuleTransformer):
                     sync = f.sync[port.clock.cd] = []
 
                 # read
-                if port.async_read:
+                if port.dat_r is None:
+                    rd_stmt = None
+                elif port.async_read:
                     f.comb.append(port.dat_r.eq(storage[port.adr]))
+                    rd_stmt = None
                 else:
                     if port.mode == WRITE_FIRST:
                         adr_reg = Signal.like(port.adr)
@@ -96,9 +99,9 @@ class MemoryToArray(ModuleTransformer):
                         rd_stmt = If(~port.we, port.dat_r.eq(storage[port.adr]))
                     else: # NO_CHANGE without write capability reduces to READ_FIRST
                         rd_stmt = port.dat_r.eq(storage[port.adr])
-                    if port.re is None:
+                    if rd_stmt is not None and port.re is None:
                         sync.append(rd_stmt)
-                    else:
+                    elif rd_stmt is not None:
                         sync.append(If(port.re, rd_stmt))
 
                 # write
@@ -175,31 +178,57 @@ class SplitMemory(ModuleTransformer):
         return mems + ports, comb, sync
 
     def _split_port(self, port, mems):
+        read_capable = port.dat_r is not None
         ports = [mem.get_port(write_capable=port.we is not None,
+                              read_capable=read_capable,
                               async_read=port.async_read,
-                              has_re=port.re is not None,
+                              # every synchronous sub-port is gated through
+                              # its read enable so that only the selected
+                              # part captures the address
+                              has_re=read_capable and not port.async_read,
                               we_granularity=port.we_granularity,
                               mode=port.mode,
                               clock_domain=port.clock.cd)
                  for mem in mems]
 
-        sel = Signal(max=len(ports), reset=len(ports) - 1)
-        sel_r = Signal.like(sel)
-        eq = sel_r.eq(sel)
-        if port.re is not None:
-            eq = If(port.re, eq)
         comb, sync = [], []
-        if port.async_read:
-            comb += [eq]
-        else:
-            sync += [eq]
-        comb += reversed([If(~port.adr[len(p.adr)], sel.eq(i))
-                          for i, p in enumerate(ports)])
-        comb += [p.adr.eq(port.adr) for p in ports]
-        comb.append(port.dat_r.eq(Array([p.dat_r for p in ports])[sel_r]))
-        if port.we is not None:
-            comb.append(Array([p.we for p in ports])[sel].eq(port.we))
-            comb += [p.dat_w.eq(port.dat_w) for p in ports]
-        if port.re is not None:
-            comb += [p.re.eq(port.re) for p in ports]
+        n = len(ports)
+        sel = Signal(max=n, reset=n - 1)
+
+        # combinatorial, fully-specified part selection. An if/else chain
+        # assigns sel in every case, so no implicit latch can be inferred.
+        offset = 0
+        select = sel.eq(0)
+        for i in range(1, n):
+            offset += mems[i - 1].depth
+            select = If(port.adr >= offset, sel.eq(i)).Else(select)
+        comb.append(select)
+
+        for i, sub_port in enumerate(ports):
+            comb.append(sub_port.adr.eq(port.adr[:len(sub_port.adr)]))
+            selected = sel == i
+
+            if port.we is not None:
+                comb.append(sub_port.dat_w.eq(port.dat_w))
+                # only the selected part may write; the comb default drives
+                # every unselected write enable to its reset value (zero)
+                comb.append(If(selected, sub_port.we.eq(port.we)))
+
+            if read_capable:
+                if port.async_read:
+                    comb.append(port.dat_r.eq(
+                        Array([p.dat_r for p in ports])[sel]))
+                else:
+                    re = port.re if port.re is not None else 1
+                    comb.append(sub_port.re.eq(re & selected))
+
+        if read_capable and not port.async_read:
+            sel_r = Signal.like(sel)
+            if port.re is None:
+                sync.append(sel_r.eq(sel))
+            else:
+                sync.append(If(port.re, sel_r.eq(sel)))
+            comb.append(port.dat_r.eq(
+                Array([p.dat_r for p in ports])[sel_r]))
+
         return ports, comb, sync
