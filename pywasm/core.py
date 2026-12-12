@@ -9,6 +9,9 @@ import struct
 import typing
 
 
+_EMPTY_EXTRA: dict = {}
+
+
 class ValType:
     # Value types are encoded by a single byte.
 
@@ -876,57 +879,101 @@ class MemInst:
         self.type = type
         self.data = bytearray()
         self.size = 0
+        self.observers: list[typing.Any] = []
         self.grow(type.limits.n)
 
+    def _notify(
+        self,
+        operation: str,
+        begin: int,
+        end: int,
+        module: 'ModuleInst | None' = None,
+        extra: dict | None = None,
+    ) -> None:
+        if not self.observers:
+            return
+        for observer in tuple(self.observers):
+            observer.on_memory_event(self, operation, begin, end, module, _EMPTY_EXTRA if extra is None else extra)
+
+    def load(self, addr: int, size: int, module: 'ModuleInst | None' = None) -> bytearray:
+        self._notify('read', addr, addr + size, module)
+        return self.data[addr:addr+size]
+
+    def store(self, addr: int, data: bytearray, module: 'ModuleInst | None' = None) -> None:
+        self._notify('write', addr, addr + len(data), module)
+        self.data[addr:addr+len(data)] = data[:len(data)]
+
+    def copy(self, dst: int, src: int, size: int, module: 'ModuleInst | None' = None) -> None:
+        self._notify('read', src, src + size, module)
+        self._notify('write', dst, dst + size, module)
+        self.data[dst:dst+size] = self.data[src:src+size]
+
+    def fill(self, dst: int, byte: int, size: int, module: 'ModuleInst | None' = None) -> None:
+        self._notify('write', dst, dst + size, module)
+        for i in range(size):
+            self.data[dst+i] = byte
+
+    def note_size(self, module: 'ModuleInst | None' = None) -> None:
+        self._notify('size', 0, len(self.data), module, {'pages': self.size})
+
     def get_i32(self, addr: int) -> int:
-        return struct.unpack('<i', self.data[addr:addr+4])[0]
+        return struct.unpack('<i', self.load(addr, 4))[0]
 
     def get_i64(self, addr: int) -> int:
-        return struct.unpack('<q', self.data[addr:addr+8])[0]
+        return struct.unpack('<q', self.load(addr, 8))[0]
 
     def get_u8(self, addr: int) -> int:
-        return self.data[addr]
+        return self.load(addr, 1)[0]
 
     def get_u16(self, addr: int) -> int:
-        return struct.unpack('<H', self.data[addr:addr+2])[0]
+        return struct.unpack('<H', self.load(addr, 2))[0]
 
     def get_u32(self, addr: int) -> int:
-        return struct.unpack('<I', self.data[addr:addr+4])[0]
+        return struct.unpack('<I', self.load(addr, 4))[0]
 
     def get_u64(self, addr: int) -> int:
-        return struct.unpack('<Q', self.data[addr:addr+8])[0]
+        return struct.unpack('<Q', self.load(addr, 8))[0]
 
     def get(self, addr: int, size: int) -> bytearray:
-        return self.data[addr:addr+size].copy()
+        return self.load(addr, size)
 
-    def grow(self, n: int) -> None:
-        if self.type.limits.m:
-            assert self.size + n <= self.type.limits.m
-        assert self.size + n <= 65536
+    def grow(self, n: int, module: 'ModuleInst | None' = None) -> None:
+        before = self.size
+        extra = {'before_pages': before, 'after_pages': before, 'requested_pages': n, 'ok': False}
+        try:
+            if self.type.limits.m:
+                assert self.size + n <= self.type.limits.m
+            assert self.size + n <= 65536
+        except AssertionError:
+            self._notify('grow', before * 64 * 1024, before * 64 * 1024, module, extra)
+            raise
         self.data.extend(bytearray(n * 64 * 1024))
         self.size += n
+        extra['after_pages'] = self.size
+        extra['ok'] = True
+        self._notify('grow', before * 64 * 1024, self.size * 64 * 1024, module, extra)
 
     def put_i32(self, addr: int, data: int) -> None:
-        self.data[addr:addr+4] = struct.pack('<i', data)
+        self.store(addr, struct.pack('<i', data))
 
     def put_i64(self, addr: int, data: int) -> None:
-        self.data[addr:addr+8] = struct.pack('<q', data)
+        self.store(addr, struct.pack('<q', data))
 
     def put_u8(self, addr: int, data: int) -> None:
-        self.data[addr] = data
+        self.store(addr, bytearray([data]))
 
     def put_u16(self, addr: int, data: int) -> None:
-        self.data[addr:addr+2] = struct.pack('<H', data)
+        self.store(addr, struct.pack('<H', data))
 
     def put_u32(self, addr: int, data: int) -> None:
-        self.data[addr:addr+4] = struct.pack('<I', data)
+        self.store(addr, struct.pack('<I', data))
 
     def put_u64(self, addr: int, data: int) -> None:
-        self.data[addr:addr+8] = struct.pack('<Q', data)
+        self.store(addr, struct.pack('<Q', data))
 
     def put(self, addr: int, data: bytearray) -> None:
         assert isinstance(data, bytearray)
-        self.data[addr:addr+len(data)] = data.copy()
+        self.store(addr, data)
 
     def suit(self, l: Limits) -> bool:
         return Limits(self.size, self.type.limits.m).suit(l)
@@ -1792,19 +1839,21 @@ class Machine:
                 raise Exception('unreachable')
 
     def evaluate_mem_load(self, offset: int, size: int) -> bytearray:
-        mems = self.store.mems[self.stack.frame[-1].module.mems[0]]
+        module = self.stack.frame[-1].module
+        mems = self.store.mems[module.mems[0]]
         addr = self.stack.value.pop().into_u32()
         addr = addr + offset
         assert addr + size <= len(mems.data)
-        return mems.data[addr:addr+size]
+        return mems.load(addr, size, module)
 
     def evaluate_mem_save(self, offset: int, size: int) -> None:
-        mems = self.store.mems[self.stack.frame[-1].module.mems[0]]
+        module = self.stack.frame[-1].module
+        mems = self.store.mems[module.mems[0]]
         data = self.stack.value.pop().data
         addr = self.stack.value.pop().into_u32()
         addr = addr + offset
         assert addr + size <= len(mems.data)
-        mems.data[addr:addr+size] = data[:size]
+        mems.store(addr, data[:size], module)
 
     def evaluate(self) -> None:
         for _ in range(1 << 32):
@@ -1998,6 +2047,7 @@ class Machine:
                 case pywasm.opcode.memory_size:
                     mems = self.store.mems[frame.module.mems[0]]
                     size = mems.size
+                    mems.note_size(frame.module)
                     self.stack.value.append(ValInst.from_i32(size))
                 case pywasm.opcode.memory_grow:
                     mems = self.store.mems[frame.module.mems[0]]
@@ -2009,7 +2059,7 @@ class Machine:
                     cndb = mems.type.limits.m == 0 or size + incr <= mems.type.limits.m
                     if cnda and cndb:
                         rets = size
-                        mems.grow(incr)
+                        mems.grow(incr, frame.module)
                     self.stack.value.append(ValInst.from_i32(rets))
                 case pywasm.opcode.i32_const:
                     a = ValInst.from_i32(instr.args[0])
@@ -2737,7 +2787,7 @@ class Machine:
                     d = self.stack.value.pop().into_u32()
                     assert s + n <= len(data.data)
                     assert d + n <= len(mems.data)
-                    mems.data[d:d+n] = data.data[s:s+n]
+                    mems.store(d, data.data[s:s+n], frame.module)
                 case pywasm.opcode.data_drop:
                     data = self.store.data[frame.module.data[instr.args[0]]]
                     data.data.clear()
@@ -2748,15 +2798,14 @@ class Machine:
                     d = self.stack.value.pop().into_u32()
                     assert s + n <= len(mems.data)
                     assert d + n <= len(mems.data)
-                    mems.data[d:d+n] = mems.data[s:s+n]
+                    mems.copy(d, s, n, frame.module)
                 case pywasm.opcode.memory_fill:
                     mems = self.store.mems[frame.module.mems[0]]
                     n = self.stack.value.pop().into_u32()
                     s = self.stack.value.pop().data[0]
                     d = self.stack.value.pop().into_u32()
                     assert d + n <= len(mems.data)
-                    for i in range(n):
-                        mems.data[d+i] = s
+                    mems.fill(d, s, n, frame.module)
                 case pywasm.opcode.table_init:
                     tabl = self.store.tabl[frame.module.tabl[instr.args[1]]]
                     elem = self.store.elem[frame.module.elem[instr.args[0]]]
