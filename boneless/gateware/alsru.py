@@ -96,6 +96,7 @@ class ALSRU(wiring.Component):
             "o_v":   Out(1), # overflow out
 
             "c_op":  In(self.Op),
+            "c_en":  In(1),
 
             "i_h":   In(1), # shift in
             "o_h":   Out(1), # shift out
@@ -161,7 +162,8 @@ class ALSRU(wiring.Component):
         m.d.comb += self.o_z.eq(self.o_o == 0)
         m.d.comb += self.o_s.eq(self.o_o[-1])
 
-        m.d.sync += self.r_o.eq(self.o_o)
+        with m.If(self.c_en):
+            m.d.sync += self.r_o.eq(self.o_o)
 
         return m
 

@@ -67,27 +67,75 @@ class CondSelector(wiring.Component):
 class ShiftSequencer(wiring.Component):
     def __init__(self, width=4):
         super().__init__({
-            "i_shamt": In(width),
-            "o_done":  Out(1),
+            "i_shamt":    In(width),
+            "o_done":     Out(1),
+            "o_arm":      Out(1),
+            "o_step":     Out(1),
+            "o_active":   Out(1),
+            "o_ready":    Out(1),
+            "o_remaining": Out(width),
+            "o_used":      Out(width),
 
-            "c_en":    In(1),
-            "c_load":  In(1),
+            "c_en":       In(1),
+            "c_load":     In(1),
+            "c_cancel":   In(1),
 
-            "r_shamt": Out(width),
+            "r_shamt":     Out(width),
+            "r_remaining": Out(width),
+            "r_used":      Out(width),
         })
 
     def elaborate(self, platform):
         m = Module()
 
-        s_next = Signal.like(self.r_shamt)
-        with m.If(self.c_load):
-            m.d.comb += s_next.eq(self.i_shamt)
-        with m.Else():
-            m.d.comb += s_next.eq(self.r_shamt - 1)
+        r_active = Signal()
+        r_done   = Signal()
+        s_step    = Signal()
 
-        with m.If(self.c_en):
-            m.d.comb += self.o_done.eq(s_next == 0)
-            m.d.sync += self.r_shamt.eq(s_next)
+        s_remaining = Signal.like(self.r_remaining)
+        s_used      = Signal.like(self.r_used)
+        m.d.comb += [
+            s_remaining.eq(Mux(s_step, self.r_remaining - 1, self.r_remaining)),
+            s_used.eq(Mux(s_step, self.r_used + 1, self.r_used)),
+        ]
+
+        m.d.comb += [
+            self.o_ready.eq(~r_active | (s_step & (self.r_remaining == 1))),
+            self.o_active.eq(r_active),
+            self.o_remaining.eq(s_remaining),
+            self.o_used.eq(s_used),
+            self.r_shamt.eq(self.r_remaining),
+            self.o_arm.eq(self.c_load & self.o_ready),
+            s_step.eq(r_active & self.c_en & ~self.c_cancel & (self.r_remaining != 0)),
+            self.o_step.eq(s_step),
+            self.o_done.eq(r_done | (s_step & (self.r_remaining == 1))),
+        ]
+
+        with m.If(self.c_load & self.o_ready):
+            m.d.sync += [
+                r_active.eq(self.i_shamt != 0),
+                self.r_remaining.eq(self.i_shamt),
+                self.r_used.eq(0),
+            ]
+        with m.Else():
+            with m.If(self.c_cancel):
+                m.d.sync += [
+                    r_active.eq(0),
+                    self.r_remaining.eq(0),
+                    self.r_used.eq(0),
+                ]
+            with m.Elif(s_step):
+                m.d.sync += [
+                    self.r_remaining.eq(s_remaining),
+                    self.r_used.eq(s_used),
+                ]
+                with m.If(self.r_remaining == 1):
+                    m.d.sync += r_active.eq(0)
+
+        with m.If(self.c_load & self.o_ready & (self.i_shamt == 0)):
+            m.d.sync += r_done.eq(1)
+        with m.Else():
+            m.d.sync += r_done.eq(0)
 
         return m
 
@@ -259,6 +307,12 @@ class CoreFSM(wiring.Component):
             m_arb.i_ptr.eq(self.s_base + m_dec.o_imm16),
         ]
 
+        m.submodules.shift = m_shift = self.m_shift
+        m.d.comb += [
+            m_shift.i_shamt.eq(self.s_b),
+            m_shift.c_cancel.eq(0),
+        ]
+
         m.submodules.alsru = m_alsru = self.m_alsru
         m.d.comb += [
             m_alsru.c_op.eq(m_dec.o_op),
@@ -284,11 +338,8 @@ class CoreFSM(wiring.Component):
                 m.d.comb += m_alsru.i_h.eq(0)
             with m.Case(m_dec.SI.MSB):
                 m.d.comb += m_alsru.i_h.eq(m_alsru.r_o[-1])
-
-        m.submodules.shift = m_shift = self.m_shift
-        m.d.comb += [
-            m_shift.i_shamt.eq(self.s_b),
-        ]
+        with m.If(m_dec.o_shift & ~m_shift.o_arm):
+            m.d.comb += m_alsru.c_op.eq(m_alsru.Op.A)
 
         dec_ld_a = m_dec.LdAStruct(m_dec.o_ld_a)
         with m.Switch(dec_ld_a.mux):
@@ -369,12 +420,15 @@ class CoreFSM(wiring.Component):
                 with m.If(m_dec.o_st_w):
                     m.d.sync += self.r_w.eq(m_alsru.o_o >> 3)
                 with m.If(m_dec.o_shift):
+                    m.d.comb += m_alsru.c_en.eq(m_shift.o_arm | m_shift.o_step)
                     m.d.comb += m_shift.c_en.eq(1)
                     m.d.comb += m_shift.c_load.eq(self.r_cycle == 0)
                     m.d.comb += self.o_done.eq(m_shift.o_done)
                 with m.Elif(m_dec.o_multi):
+                    m.d.comb += m_alsru.c_en.eq(1)
                     m.d.comb += self.o_done.eq(self.r_cycle == 1)
                 with m.Else():
+                    m.d.comb += m_alsru.c_en.eq(1)
                     m.d.comb += self.o_done.eq(1)
                 with m.If(self.o_done):
                     m.d.comb += m_pc.c_set.eq(m_dec.o_st_pc)
