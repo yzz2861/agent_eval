@@ -68,6 +68,11 @@ class AsyncSerialRX(wiring.Component):
             Error flag. The received bits do not fit in a frame.
         err.parity : Signal, out
             Error flag. The parity check has failed.
+        err.break : Signal, out
+            Break status. Asserted after a continuous low input lasts for one complete
+            frame time, and remains asserted until the input returns high.
+        break : Signal, out
+            Break event strobe. Asserted for one clock cycle when a new break is reported.
         rdy : Signal, out
             Read strobe.
         ack : Signal, in
@@ -90,8 +95,10 @@ class AsyncSerialRX(wiring.Component):
             super().__init__({
                 "divisor": In(unsigned(self._divisor_bits), init=self._divisor),
                 "data":    Out(unsigned(self._data_bits)),
-                "err":     Out(data.StructLayout({"overflow": 1, "frame": 1, "parity": 1})),
+                "err":     Out(data.StructLayout({"overflow": 1, "frame": 1, "parity": 1,
+                                                  "break": 1})),
                 "rdy":     Out(unsigned(1)),
+                "break":   Out(unsigned(1)),
                 "ack":     In(unsigned(1)),
                 "i":       In(unsigned(1), init=1),
             })
@@ -183,6 +190,13 @@ class AsyncSerialRX(wiring.Component):
         shreg = Signal(_FrameLayout(len(self.data), self.signature.parity))
         bitno = Signal(range(len(shreg.as_value())))
 
+        frame_bits = len(shreg.as_value())
+        break_threshold = frame_bits * self.signature.divisor
+        break_count = Signal(range(break_threshold + 1))
+        break_event = Signal()
+        err_break = getattr(self.err, "break")
+        break_strobe = getattr(self, "break")
+
         if self._pins is not None:
             m.submodules += FFSynchronizer(self._pins.rx.i, self.i, init=1)
 
@@ -216,7 +230,28 @@ class AsyncSerialRX(wiring.Component):
                                              self.signature.parity._compute_bit(shreg.data))),
                     ]
                 m.d.sync += self.err.overflow.eq(~self.ack)
-                m.next = "IDLE"
+
+                with m.If((shreg.stop == 0) & ~self.i):
+                    m.next = "BREAK"
+                with m.Else():
+                    m.next = "IDLE"
+
+            with m.State("BREAK"):
+                with m.If(self.i):
+                    m.next = "IDLE"
+
+        m.d.comb += break_event.eq(
+            ~self.i & fsm.ongoing("BREAK") &
+            (break_count >= break_threshold - 1) & ~err_break
+        )
+        m.d.sync += break_count.eq(
+            Mux(self.i, 0,
+                Mux(break_count >= break_threshold, break_threshold, break_count + 1))
+        )
+        m.d.sync += [
+            err_break.eq(Mux(self.i, 0, err_break | break_event)),
+            break_strobe.eq(break_event),
+        ]
 
         with m.If(self.ack):
             m.d.sync += self.rdy.eq(fsm.ongoing("DONE"))

@@ -27,8 +27,10 @@ class AsyncSerialRXSignatureTestCase(TestCase):
         self.assertEqual(sig.members, Signature({
             "divisor": In(unsigned(8), init=10),
             "data":    Out(unsigned(7)),
-            "err":     Out(StructLayout({"overflow": 1, "frame": 1, "parity": 1})),
+            "err":     Out(StructLayout({"overflow": 1, "frame": 1, "parity": 1,
+                                          "break": 1})),
             "rdy":     Out(unsigned(1)),
+            "break":   Out(unsigned(1)),
             "ack":     In(unsigned(1)),
             "i":       In(unsigned(1), init=1),
         }).members)
@@ -64,8 +66,10 @@ class AsyncSerialRXSignatureTestCase(TestCase):
                                         "'err': Out(StructLayout({"
                                             "'overflow': 1, "
                                             "'frame': 1, "
-                                            "'parity': 1})), "
+                                            "'parity': 1, "
+                                            "'break': 1})), "
                                         "'rdy': Out(unsigned(1)), "
+                                        "'break': Out(unsigned(1)), "
                                         "'ack': In(unsigned(1)), "
                                         "'i': In(unsigned(1), init=1)}))")
 
@@ -231,6 +235,227 @@ class AsyncSerialRXTestCase(TestCase):
         sim.add_clock(1e-6)
         sim.add_testbench(testbench)
         with sim.write_vcd(vcd_file="test.vcd"):
+            sim.run()
+
+    def test_8n1_zero(self):
+        dut = AsyncSerialRX(divisor=5, data_bits=8, parity="none")
+        self._rx_test(dut, [0] + [0] * 8 + [1], data=0)
+
+    def test_break_single_event_and_recovery(self):
+        dut = AsyncSerialRX(divisor=8)
+
+        async def testbench(ctx):
+            err_break = getattr(dut.err, "break")
+            break_strobe = getattr(dut, "break")
+            divisor = ctx.get(dut.divisor)
+            ctx.set(dut.ack, 1)
+            self.assertFalse(ctx.get(err_break))
+
+            ctx.set(dut.i, 0)
+            await ctx.tick().until(break_strobe)
+            self.assertTrue(ctx.get(err_break))
+            self.assertTrue(ctx.get(break_strobe))
+
+            await ctx.tick()
+            self.assertFalse(ctx.get(break_strobe))
+            self.assertTrue(ctx.get(err_break))
+            await ctx.tick().repeat(20 * divisor)
+            self.assertTrue(ctx.get(err_break))
+            self.assertFalse(ctx.get(break_strobe))
+
+            ctx.set(dut.i, 1)
+            await ctx.tick().repeat(2)
+            self.assertFalse(ctx.get(err_break))
+
+            await self._rx_bits(ctx, dut, [0] + [0] * 8 + [1])
+            await ctx.tick().until(dut.rdy)
+            self.assertEqual(ctx.get(dut.data), 0)
+            self.assertFalse(ctx.get(dut.err.frame))
+            self.assertFalse(ctx.get(err_break))
+
+        sim = Simulator(dut)
+        sim.add_clock(1e-6)
+        sim.add_testbench(testbench)
+        sim.run()
+
+    def test_break_timing_with_divisor_eight(self):
+        dut = AsyncSerialRX(divisor=8)
+
+        async def testbench(ctx):
+            err_break = getattr(dut.err, "break")
+            ctx.set(dut.i, 0)
+
+            elapsed = 0
+            while elapsed < 90:
+                await ctx.tick()
+                elapsed += 1
+                if ctx.get(err_break):
+                    break
+            self.assertLessEqual(elapsed, 82)
+            self.assertTrue(ctx.get(err_break))
+
+            ctx.set(dut.i, 1)
+            await ctx.tick()
+            self.assertFalse(ctx.get(err_break))
+
+        sim = Simulator(dut)
+        sim.add_clock(1e-6)
+        sim.add_testbench(testbench)
+        sim.run()
+
+    def test_break_without_ack(self):
+        dut = AsyncSerialRX(divisor=8)
+
+        async def testbench(ctx):
+            err_break = getattr(dut.err, "break")
+            break_strobe = getattr(dut, "break")
+
+            ctx.set(dut.ack, 0)
+            ctx.set(dut.i, 0)
+            await ctx.tick().until(break_strobe)
+            self.assertTrue(ctx.get(err_break))
+            self.assertFalse(ctx.get(dut.rdy))
+
+            ctx.set(dut.i, 1)
+            await ctx.tick().repeat(2)
+            self.assertFalse(ctx.get(err_break))
+
+            ctx.set(dut.ack, 1)
+            await self._rx_bits(ctx, dut, [0] + [0] * 8 + [1])
+            await ctx.tick().until(dut.rdy)
+            self.assertEqual(ctx.get(dut.data), 0)
+            self.assertFalse(ctx.get(dut.err.frame))
+            self.assertFalse(ctx.get(dut.err.overflow))
+            self.assertFalse(ctx.get(err_break))
+
+        sim = Simulator(dut)
+        sim.add_clock(1e-6)
+        sim.add_testbench(testbench)
+        sim.run()
+
+    def test_128_breaks_interleaved_with_zero_bytes(self):
+        dut = AsyncSerialRX(divisor=8)
+        break_pulses = 0
+        monitor_finished = False
+
+        async def monitor(ctx):
+            nonlocal break_pulses
+            previous = 0
+            break_strobe = getattr(dut, "break")
+            while not monitor_finished:
+                await ctx.tick()
+                current = ctx.get(break_strobe)
+                if current and not previous:
+                    break_pulses += 1
+                previous = current
+
+        async def testbench(ctx):
+            nonlocal monitor_finished
+            err_break = getattr(dut.err, "break")
+            break_strobe = getattr(dut, "break")
+            ctx.set(dut.ack, 1)
+            zero_frames = 0
+
+            for _ in range(128):
+                ctx.set(dut.i, 0)
+                await ctx.tick().until(break_strobe)
+                await ctx.tick().repeat(4)
+
+                ctx.set(dut.i, 1)
+                await ctx.tick().repeat(2)
+
+                await self._rx_bits(ctx, dut, [0] + [0] * 8 + [1])
+                await ctx.tick().until(dut.rdy)
+                self.assertEqual(ctx.get(dut.data), 0)
+                self.assertFalse(ctx.get(dut.err.frame))
+                self.assertFalse(ctx.get(err_break))
+                zero_frames += 1
+
+            self.assertEqual(zero_frames, 128)
+            monitor_finished = True
+            await ctx.tick().repeat(2)
+
+        sim = Simulator(dut)
+        sim.add_clock(1e-6)
+        sim.add_testbench(monitor)
+        sim.add_testbench(testbench)
+        sim.run()
+        self.assertEqual(break_pulses, 128)
+
+    def test_break_ignores_short_glitches(self):
+        for glitch_cycles in (1, 2, 4, 8):
+            dut = AsyncSerialRX(divisor=8)
+
+            async def testbench(ctx):
+                err_break = getattr(dut.err, "break")
+                break_strobe = getattr(dut, "break")
+                ctx.set(dut.i, 0)
+                await ctx.tick().repeat(glitch_cycles)
+                ctx.set(dut.i, 1)
+                await ctx.tick().repeat(100)
+                self.assertFalse(ctx.get(err_break))
+                self.assertEqual(ctx.get(break_strobe), 0)
+
+            sim = Simulator(dut)
+            sim.add_clock(1e-6)
+            sim.add_testbench(testbench)
+            sim.run()
+
+    def test_start_bit_immediately_after_break_high(self):
+        dut = AsyncSerialRX(divisor=8)
+
+        async def testbench(ctx):
+            err_break = getattr(dut.err, "break")
+            break_strobe = getattr(dut, "break")
+            divisor = ctx.get(dut.divisor)
+            ctx.set(dut.ack, 1)
+
+            ctx.set(dut.i, 0)
+            await ctx.tick().until(break_strobe)
+            await ctx.tick().repeat(4)
+
+            ctx.set(dut.i, 1)
+            await ctx.tick()
+            self.assertFalse(ctx.get(err_break))
+
+            ctx.set(dut.i, 0)
+            for bit in [0] * 8 + [1]:
+                await ctx.tick().repeat(divisor)
+                ctx.set(dut.i, bit)
+
+            await ctx.tick().until(dut.rdy)
+            self.assertEqual(ctx.get(dut.data), 0)
+            self.assertFalse(ctx.get(dut.err.frame))
+            self.assertFalse(ctx.get(err_break))
+
+        sim = Simulator(dut)
+        sim.add_clock(1e-6)
+        sim.add_testbench(testbench)
+        sim.run()
+
+    def test_break_recovery_with_extra_stop_idle(self):
+        for idle_bit_times in (1, 2, 4):
+            dut = AsyncSerialRX(divisor=8)
+
+            async def testbench(ctx):
+                err_break = getattr(dut.err, "break")
+                break_strobe = getattr(dut, "break")
+                ctx.set(dut.ack, 1)
+
+                ctx.set(dut.i, 0)
+                await ctx.tick().until(break_strobe)
+                ctx.set(dut.i, 1)
+                await ctx.tick().repeat(idle_bit_times * ctx.get(dut.divisor))
+
+                await self._rx_bits(ctx, dut, [0] + [0] * 8 + [1])
+                await ctx.tick().until(dut.rdy)
+                self.assertEqual(ctx.get(dut.data), 0)
+                self.assertFalse(ctx.get(dut.err.frame))
+                self.assertFalse(ctx.get(err_break))
+
+            sim = Simulator(dut)
+            sim.add_clock(1e-6)
+            sim.add_testbench(testbench)
             sim.run()
 
 
@@ -463,8 +688,10 @@ class AsyncSerialSignatureTestCase(TestCase):
                                             "'err': Out(StructLayout({"
                                                 "'overflow': 1, "
                                                 "'frame': 1, "
-                                                "'parity': 1})), "
+                                                "'parity': 1, "
+                                                "'break': 1})), "
                                             "'rdy': Out(unsigned(1)), "
+                                            "'break': Out(unsigned(1)), "
                                             "'ack': In(unsigned(1)), "
                                             "'i': In(unsigned(1), init=1)}))), "
                                         "'tx': Out(AsyncSerialTX.Signature(SignatureMembers({"
