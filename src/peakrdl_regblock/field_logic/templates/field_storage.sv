@@ -3,6 +3,11 @@
 always_comb begin
     automatic logic [{{node.width-1}}:0] next_c;
     automatic logic load_next_c;
+    {%- if field_logic.counter_net_saturates(node) %}
+    automatic logic signed [{{node.width+1}}:0] counter_net_next_c;
+    automatic logic signed [{{node.width+1}}:0] counter_net_incr_ext;
+    automatic logic signed [{{node.width+1}}:0] counter_net_decr_ext;
+    {%- endif %}
     next_c = {{field_logic.get_storage_identifier(node)}};
     load_next_c = '0;
 
@@ -30,11 +35,13 @@ always_comb begin
     {%- endif %}
     {%- endif %}
 
-    {%- if node.is_up_counter %}
+    {%- if field_logic.counter_net_saturates(node) %}
+    {{counter_macros.net_counter(node)}}
+    {%- elif node.is_up_counter %}
     {{counter_macros.up_counter(node)}}
     {%- endif %}
 
-    {%- if node.is_down_counter %}
+    {%- if node.is_down_counter and not field_logic.counter_net_saturates(node) %}
     {{counter_macros.down_counter(node)}}
     {%- endif %}
     {{field_logic.get_field_combo_identifier(node, "next")}} = next_c;

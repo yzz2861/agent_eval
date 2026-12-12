@@ -163,6 +163,25 @@ Unless alternate control signals are specified, the existence of input signals
 of counter described.
 
 
+counter_net_saturate
+^^^^^^^^^^^^^^^^^^^^
+Opt in to same-cycle net-change accounting for an up/down saturating counter.
+When both ``incr`` and ``decr`` are asserted in the same cycle, their step values
+are combined into one signed delta and the saturation limits are applied once to
+the final result. This prevents an intermediate clamp from changing the result
+of a counteracting pair (for example, ``249 + 10 - 10`` remains ``249`` when the
+upper limit is ``250``).
+
+The default is ``false``, which preserves the legacy behavior of applying the
+increment and decrement sequentially. The equivalent ``counter_net`` and
+``net_saturate`` boolean aliases, and ``counter_saturate_mode = "net"``, select
+the same mode.
+
+The mode uses the counter's registered value as the common sample for readback,
+``incrthreshold``/``decrthreshold``, and ``incrsaturate``/``decrsaturate``. It
+does not add a read wait state, and still uses a single stored counter value.
+
+
 incr
 ^^^^
 Assign a reference to an alternate control signal to increment the counter.

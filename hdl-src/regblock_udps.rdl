@@ -52,3 +52,33 @@ property fracwidth {
     type = longint unsigned;
     component = field;
 };
+
+property counter_net_saturate {
+    type = boolean;
+    component = field;
+};
+
+property counter_net {
+    type = boolean;
+    component = field;
+};
+
+property net_saturate {
+    type = boolean;
+    component = field;
+};
+
+property counter_net_change {
+    type = boolean;
+    component = field;
+};
+
+property counter_saturate_mode {
+    type = string;
+    component = field;
+};
+
+property counter_net_mode {
+    type = string;
+    component = field;
+};

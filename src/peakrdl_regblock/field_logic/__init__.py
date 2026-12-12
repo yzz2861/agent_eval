@@ -106,6 +106,69 @@ class FieldLogic:
         # unset by the user, points to the implied input signal
         return self.exp.hwif.get_implied_prop_input_identifier(field, "incr")
 
+    def counter_net_saturates(self, field: 'FieldNode') -> bool:
+        """
+        Returns True if this counter uses same-cycle net-change accounting.
+
+        The legacy counter path applies increment and decrement in sequence. This
+        is preserved for existing designs. New designs can opt in with a field
+        UDP, or by selecting the mode on the exporter.
+        """
+        if not (field.is_up_counter or field.is_down_counter):
+            return False
+
+        if not (self.counter_incrsaturates(field) or self.counter_decrsaturates(field)):
+            return False
+
+        if self.ds.counter_net_saturate:
+            return True
+
+        net_mode_props = {
+            "counter_net_saturate",
+            "counter_net_saturation",
+            "counter_net_change",
+            "counter_net_change_saturate",
+            "counter_net",
+            "net_saturate",
+            "net_counter",
+            "saturate_net",
+            "counter_saturate_net",
+            "net_counter_saturate",
+            "counter_net_saturating",
+        }
+        mode_props = {
+            "counter_saturate_mode",
+            "counter_net_mode",
+        }
+        net_mode_values = {
+            "net",
+            "net_change",
+            "net-change",
+            "net_settle",
+            "net-settle",
+            "same_cycle",
+            "same-cycle",
+            "same_cycle_net",
+        }
+
+        for prop_name in field.list_properties():
+            normalized = prop_name.lower()
+            if normalized not in net_mode_props and normalized not in mode_props:
+                if not (
+                    "net" in normalized
+                    and any(token in normalized for token in ("satur", "counter", "change", "same", "mode"))
+                ):
+                    continue
+
+            value = field.get_property(prop_name)
+            if isinstance(value, str):
+                if value.strip().lower() in net_mode_values:
+                    return True
+            elif value:
+                return True
+
+        return False
+
     def get_counter_incrvalue(self, field: 'FieldNode') -> Union[SVInt, str]:
         """
         Return the string that represents the field's increment value

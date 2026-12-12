@@ -1,0 +1,46 @@
+addrmap top {
+    reg {
+        field { sw=rw; hw=na; } incr_step[7:0] = 10;
+        field { sw=rw; hw=na; } decr_step[15:8] = 10;
+        field { sw=rw; hw=na; } incr_limit[23:16] = 250;
+        field { sw=rw; hw=na; } decr_limit[31:24] = 5;
+    } control8 @ 0x0;
+
+    reg {
+        field { sw=rw; hw=na; } incr_step[15:0] = 10;
+        field { sw=rw; hw=na; } decr_step[31:16] = 10;
+    } control16 @ 0x4;
+
+    reg {
+        field { sw=rw; hw=na; } incr_limit[15:0] = 65530;
+        field { sw=rw; hw=na; } decr_limit[31:16] = 5;
+    } limits16 @ 0x8;
+
+    reg {
+        field {
+            sw=r; hw=r; counter;
+            counter_net_saturate;
+            incrthreshold = 240;
+            decrthreshold = 10;
+            hwset; hwclr;
+        } count8[7:0] = 0;
+
+        field {
+            sw=r; hw=r; counter;
+            counter_net_saturate;
+            incrthreshold = 65000;
+            decrthreshold = 10;
+            hwset; hwclr;
+        } count16[23:8] = 0;
+    } counters @ 0xC;
+
+    counters.count8->incrvalue = control8.incr_step;
+    counters.count8->decrvalue = control8.decr_step;
+    counters.count8->incrsaturate = control8.incr_limit;
+    counters.count8->decrsaturate = control8.decr_limit;
+
+    counters.count16->incrvalue = control16.incr_step;
+    counters.count16->decrvalue = control16.decr_step;
+    counters.count16->incrsaturate = limits16.incr_limit;
+    counters.count16->decrsaturate = limits16.decr_limit;
+};

@@ -127,6 +127,14 @@ class RegblockExporter:
             If overriden to True: If an illegal access is performed to a read-only or write-only
             register, the CPUIF response signal shows an error. For example: APB.PSLVERR = 1'b1,
             AXI4LITE.*RESP = 2'b10.
+        counter_net_saturate: bool
+            Opt in to same-cycle net-change accounting for saturating up/down counters.
+            The default is False, which preserves the legacy sequential increment and
+            decrement behavior. This can also be selected per field in RDL with the
+            ``counter_net_saturate`` UDP.
+        counter_saturate_mode: str
+            Select ``"net"`` or ``"legacy"`` counter accounting globally. The default
+            is ``"legacy"``. A per-field RDL setting takes the same values.
         """
         # If it is the root node, skip to top addrmap
         if isinstance(node, RootNode):
@@ -278,6 +286,33 @@ class DesignState:
         # Generating a cpuif error
         self.err_if_bad_addr = kwargs.pop("err_if_bad_addr", False) # type: bool
         self.err_if_bad_rw = kwargs.pop("err_if_bad_rw", False) # type: bool
+
+        # Optional counter behavior. Legacy sequential accounting remains the
+        # default so existing register maps keep their current behavior.
+        counter_mode_flags = [
+            bool(kwargs.pop(name, False))
+            for name in (
+                "counter_net_saturate", "counter_net", "net_saturate",
+                "saturate_net", "counter_net_change",
+            )
+        ]
+        self.counter_net_saturate = any(counter_mode_flags)
+        net_mode_values = {
+            "net", "net_change", "net-change", "net_settle", "net-settle",
+            "same_cycle", "same-cycle", "same_cycle_net",
+        }
+        for name in (
+            "counter_saturate_mode", "counter_net_mode", "counter_mode",
+            "counter_saturation_mode", "saturate_mode",
+        ):
+            mode = kwargs.pop(name, None)
+            if mode is not None:
+                if isinstance(mode, bool):
+                    self.counter_net_saturate = self.counter_net_saturate or mode
+                else:
+                    self.counter_net_saturate = self.counter_net_saturate or (
+                        str(mode).strip().lower() in net_mode_values
+                    )
 
         #------------------------
         # Info about the design
