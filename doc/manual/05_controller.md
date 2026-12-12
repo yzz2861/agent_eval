@@ -149,6 +149,12 @@ The postponer groups refreshes (`refresh_postponing`, 1 by default, 8 at most). 
 tREFI periods and then runs N refresh sequences back to back. Fewer interruptions help long
 bursts of traffic, at the cost of a longer pause each time.
 
+Each tREFI period adds a refresh credit. If the bank machines keep a refresh waiting, the credits
+that expire meanwhile stay pending instead of being dropped; once the bank machines grant access,
+the refresher drains them as quickly as the DRAM timings allow. It returns to the normal traffic
+between refresh batches so a request that is already waiting can be accepted, and credits that
+arrive during the catch-up are queued after the older ones.
+
 A ZQCS command recalibrates the output drivers and terminations of the DRAM. When the module
 defines tZQCS, the refresher runs one at `refresh_zqcs_freq`, 1 Hz by default. The request waits
 for the end of the next refresh sequence, then a PREA, tRP, the ZQCS and tZQCS follow.

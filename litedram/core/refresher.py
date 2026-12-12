@@ -79,6 +79,9 @@ class RefreshSequencer(Module):
     def __init__(self, cmd, trp, trfc, postponing=1):
         self.start = Signal()
         self.done  = Signal()
+        # Number of refresh sequences to execute minus one. The default keeps the historical
+        # behavior (postponing sequences); the Refresher overrides it to drain the credit counter.
+        self.count_i = Signal(bits_for(postponing), reset=postponing - 1)
 
         # # #
 
@@ -88,7 +91,7 @@ class RefreshSequencer(Module):
         count = Signal(bits_for(postponing), reset=postponing-1)
         self.sync += [
             If(self.start,
-                count.eq(count.reset)
+                count.eq(self.count_i)
             ).Elif(executer.done,
                 If(count != 0,
                     count.eq(count - 1)
@@ -133,25 +136,35 @@ class RefreshTimer(Module):
 class RefreshPostponer(Module):
     """Refresh Postponer
 
-    Postpone N Refresh requests and generate a request when N is reached.
+    Accumulate refresh credits. The tREFI timer produces one credit per period; a request is
+    generated once ``postponing`` credits are available. Credits are only removed when the
+    refresher consumes them, so requests that expire while the bank machines are busy are kept
+    and can be executed later instead of being lost.
     """
     def __init__(self, postponing=1):
         self.req_i = Signal()
         self.req_o = Signal()
+        self.consume       = Signal(bits_for(max(postponing, 1)))
+        self.consume_valid = Signal()
+        self.credits       = credits = Signal(32)
 
         # # #
 
-        count = Signal(bits_for(postponing), reset=postponing-1)
+        # A credit can arrive in the same cycle as credits are consumed (for example at the
+        # recovery instant): keep both events instead of letting one overwrite the other. Saturate
+        # the counter instead of wrapping around if it ever reaches its maximum value.
         self.sync += [
-            self.req_o.eq(0),
-            If(self.req_i,
-                count.eq(count - 1),
-                If(count == 0,
-                    count.eq(count.reset),
-                    self.req_o.eq(1)
+            If(self.req_i & ~self.consume_valid,
+                If(credits != 2**len(credits) - 1,
+                    credits.eq(credits + 1)
                 )
+            ).Elif(self.consume_valid & ~self.req_i,
+                credits.eq(credits - self.consume)
+            ).Elif(self.req_i & self.consume_valid,
+                credits.eq(credits + 1 - self.consume)
             )
         ]
+        self.comb += self.req_o.eq(credits >= postponing)
 
 # ZQCSExecuter ----------------------------------------------------------------------------------
 
@@ -241,11 +254,29 @@ class Refresher(Module):
         postponer = RefreshPostponer(postponing)
         self.submodules.postponer = postponer
         self.comb += postponer.req_i.eq(self.timer.done)
-        self.comb += wants_refresh.eq(postponer.req_o)
 
         # Refresh Sequencer ------------------------------------------------------------------------
         sequencer = RefreshSequencer(cmd, settings.timing.tRP, settings.timing.tRFC, postponing)
         self.submodules.sequencer = sequencer
+
+        # Refresh Credits --------------------------------------------------------------------------
+        # Drain all the credits accumulated while the refresher was waiting for the bank machines.
+        # The debt flag keeps draining even when less than ``postponing`` credits remain; without
+        # it these credits would wait for another full postponing window. It is cleared only when
+        # the counter is empty and no sequence is running, so a credit arriving during the
+        # compensation is queued after the old ones instead of being lost.
+        refresh_batch = Signal(bits_for(postponing))
+        refresh_debt  = Signal()
+        self.comb += [
+            If(postponer.credits >= postponing,
+                refresh_batch.eq(postponing)
+            ).Else(
+                refresh_batch.eq(postponer.credits)
+            ),
+            wants_refresh.eq(postponer.req_o | (refresh_debt & (postponer.credits != 0))),
+            sequencer.count_i.eq(refresh_batch - 1),
+            postponer.consume.eq(refresh_batch),
+        ]
 
         if settings.timing.tZQCS is not None:
             # ZQCS Timer ---------------------------------------------------------------------------
@@ -281,6 +312,7 @@ class Refresher(Module):
             cmd.valid.eq(1),
             If(cmd.ready,
                 sequencer.start.eq(1),
+                postponer.consume_valid.eq(1),
                 NextState("DO-REFRESH")
             )
         )
@@ -315,3 +347,17 @@ class Refresher(Module):
                     NextState("IDLE")
                 )
             )
+
+        # Refresh Debt -----------------------------------------------------------------------------
+        # Set while credits remain after a request has been blocked (or after a batch that does not
+        # consume all the accumulated credits). The debt is only cleared once the counter is empty
+        # and the FSM is idle, so credits arriving during the compensation stay queued behind the
+        # old ones.
+        self.sync += [
+            If((postponer.credits == 0) & fsm.ongoing("IDLE"),
+                refresh_debt.eq(0)
+            ).Elif((postponer.consume_valid & (postponer.credits > refresh_batch)) |
+                  (cmd.valid & ~cmd.ready),
+                refresh_debt.eq(1)
+            )
+        ]
