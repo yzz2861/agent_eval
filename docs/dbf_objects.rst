@@ -74,6 +74,13 @@ raw=False
   Returns all data values as byte strings. This can be used for
   debugging or for doing your own decoding.
 
+tail_padding=None
+  Fixed number of padding bytes stored after each formal record position.
+  Standard DBF files use ``0``. For offline exports with a known fixed
+  tail, pass the padding size (for example ``tail_padding=5``). When
+  ``None``, the scanner probes the fixed physical stride and uses ``0``
+  unless another stride aligns more record markers.
+
 
 Methods
 -------
@@ -88,6 +95,15 @@ unload()
    attributes will now be instances of ``RecordIterator``, which
    streams records from disk.
 
+scan(tail_padding=None, parse=True, include_raw=False, recfactory=None)
+   Stream every physical record position as a ``PhysicalRecord`` event.
+   Complete active records have ``state='active'``; complete deleted
+   records have ``state='deleted'``. A truncated final position has
+   ``state='incomplete'`` and a ``RecordDiagnostic`` with the physical
+   number, file offset, expected/received lengths and missing byte count.
+   The returned ``RecordScanner`` counts states after consumption and
+   keeps only one record in memory at a time.
+
 
 Attributes
 ----------
@@ -101,6 +117,11 @@ deleted
   If the table is loaded this is a list of deleted records. If not,
   it's a ``RecordIterator`` object. In either case, iterating over it
   or calling ``len()`` on it will give the same results.
+
+diagnostics
+  Diagnostics reported by the most recent physical scan or record
+  iteration. The streaming ``scan()`` scanner also stores the same
+  diagnostics in its ``diagnostics`` list.
 
 loaded
   ``True`` if records are loaded into memory.

@@ -6,6 +6,7 @@ import sys
 import datetime
 import platform
 import collections
+import logging
 
 from .ifiles import ifind
 from .struct_parser import StructParser
@@ -14,6 +15,10 @@ from .memo import find_memofile, open_memofile, FakeMemoFile
 from .codepages import guess_encoding
 from .dbversions import get_dbversion_string
 from .exceptions import DBFNotFound, MissingMemoFile
+from .scan import (ACTIVE, DELETED, INCOMPLETE, INVALID_MARKER,
+                    PhysicalRecord, RecordDiagnostic, RecordScanner)
+
+logger = logging.getLogger(__name__)
 
 _py_version = (sys.version_info.major, sys.version_info.minor)
 _py_impl = platform.python_implementation()
@@ -92,7 +97,8 @@ class DBF(object):
                  load=False,
                  raw=False,
                  ignore_missing_memofile=False,
-                 char_decode_errors='strict'):
+                 char_decode_errors='strict',
+                 tail_padding=None):
 
         self.encoding = encoding
         self.ignorecase = ignorecase
@@ -101,6 +107,8 @@ class DBF(object):
         self.raw = raw
         self.ignore_missing_memofile = ignore_missing_memofile
         self.char_decode_errors = char_decode_errors
+        self.tail_padding = tail_padding
+        self._detected_tail_padding = None
 
         if recfactory is None:
             self.recfactory = lambda items: items
@@ -112,6 +120,7 @@ class DBF(object):
         self.name = os.path.splitext(self.name)[0].lower()
         self._records = None
         self._deleted = None
+        self.diagnostics = []
 
         if ignorecase:
             self.filename = ifind(filename)
@@ -210,6 +219,29 @@ class DBF(object):
         else:
             return RecordIterator(self, b'*')
 
+    def scan(self, tail_padding=None, parse=True, include_raw=False,
+             recfactory=None):
+        """Stream physical record positions as ``PhysicalRecord`` events.
+
+        The returned ``RecordScanner`` yields complete active and deleted
+        records plus diagnostics for truncated or invalid tail positions.
+        It never loads the whole table into memory.
+        """
+        if tail_padding is None:
+            tail_padding = self.tail_padding
+
+        return RecordScanner(
+            self,
+            tail_padding=tail_padding,
+            parse=parse,
+            include_raw=include_raw,
+            recfactory=recfactory)
+
+    @property
+    def errors(self):
+        """Diagnostics from the most recent physical scan."""
+        return self.diagnostics
+
     def _read_header(self, infile):
         # Todo: more checks?
         self.header = DBFHeader.read(infile)
@@ -280,56 +312,232 @@ class DBF(object):
     def _count_records(self, record_type=b' '):
         count = 0
 
-        with open(self.filename, 'rb') as infile:
-            # Skip to first record.
-            infile.seek(self.header.headerlen, 0)
-
-            while True:
-                sep = infile.read(1)
-                if sep == record_type:
-                    count += 1
-                    self._skip_record(infile)
-                elif sep in (b'\x1a', b''):
-                    # End of records.
-                    break
-                else:
-                    self._skip_record(infile)
+        for record in self._iter_physical_records(parse=False):
+            if record.complete and record.marker == record_type:
+                count += 1
 
         return count
 
     def _iter_records(self, record_type=b' '):
-        with open(self.filename, 'rb') as infile, \
-             self._open_memofile() as memofile:
+        for record in self._iter_physical_records():
+            if record.complete and record.marker == record_type:
+                yield record.data
 
-            # Skip to first record.
-            infile.seek(self.header.headerlen, 0)
+    def _resolve_tail_padding(self, infile, tail_padding):
+        if tail_padding is None:
+            tail_padding = self.tail_padding
 
-            if self.raw:
-                def parse(_, data):
-                    return data
-            else:
-                field_parser = self.parserclass(self, memofile)
-                parse = field_parser.parse
+        if tail_padding is None:
+            if self._detected_tail_padding is None:
+                self._detected_tail_padding = \
+                    self._detect_tail_padding(infile)
+            return self._detected_tail_padding
 
-            # Shortcuts for speed.
-            skip_record = self._skip_record
-            read = infile.read
+        padding = int(tail_padding)
+        if padding < 0:
+            raise ValueError('tail_padding must be a non-negative integer')
+        return padding
 
-            while True:
-                sep = read(1)
+    def _detect_tail_padding(self, infile):
+        start = self.header.headerlen
+        formal_length = self.header.recordlen
 
-                if sep == record_type:
-                    items = [
-                        (field.name, parse(field, read(field.length)))
-                        for field in self.fields
-                    ]
-                    yield self.recfactory(items)
+        if infile.read(1) not in (b' ', b'*'):
+            return 0
 
-                elif sep in (b'\x1a', b''):
-                    # End of records.
+        try:
+            file_size = os.fstat(infile.fileno()).st_size
+        except (AttributeError, OSError):
+            file_size = None
+
+        probe_count = min(8, max(1, self.header.numrecords - 1))
+        best_padding = 0
+        best_score = -1
+
+        for padding in range(0, 65):
+            score = 0
+            for position in range(1, probe_count + 1):
+                offset = start + position * (formal_length + padding)
+                if file_size is not None and offset >= file_size:
                     break
+
+                infile.seek(offset, os.SEEK_SET)
+                marker = infile.read(1)
+                if marker in (b' ', b'*', b'\x1a'):
+                    score += 1
+
+            if score > best_score:
+                best_score = score
+                best_padding = padding
+
+        return best_padding if best_score > 0 else 0
+
+    def _record_diagnostic(self, code, position, offset, marker,
+                          expected_length, received_length):
+        missing_bytes = max(0, expected_length - received_length)
+        if code == INCOMPLETE:
+            reason = 'record ends before all formal field bytes arrived'
+        else:
+            reason = 'expected active (0x20) or deleted (0x2a) marker'
+
+        message = (
+            '{reason}: {filename} physical record {number} at offset '
+            '{offset} (marker={marker!r}); expected {expected} bytes, '
+            'received {received}, missing {missing}'.format(
+                reason=reason,
+                filename=self.filename,
+                number=position + 1,
+                offset=offset,
+                marker=marker,
+                expected=expected_length,
+                received=received_length,
+                missing=missing_bytes))
+
+        return RecordDiagnostic(
+            code,
+            self.filename,
+            position + 1,
+            position,
+            offset,
+            expected_length,
+            received_length,
+            missing_bytes,
+            message)
+
+    def _report_record_diagnostic(self, code, position, offset, marker,
+                                  expected_length, received_length):
+        diagnostic = self._record_diagnostic(
+            code,
+            position,
+            offset,
+            marker,
+            expected_length,
+            received_length)
+        self.diagnostics.append(diagnostic)
+        logger.warning(diagnostic.message)
+        return diagnostic
+
+    def _iter_physical_records(self, tail_padding=None, parse=True,
+                               include_raw=False, recfactory=None):
+        if recfactory is None:
+            recfactory = self.recfactory
+
+        self.diagnostics = []
+
+        memofile = self._open_memofile() if parse else None
+
+        try:
+            with open(self.filename, 'rb') as infile:
+                infile.seek(self.header.headerlen, os.SEEK_SET)
+                padding = self._resolve_tail_padding(
+                    infile, tail_padding)
+                stride = self.header.recordlen + padding
+                formal_length = self.header.recordlen
+                payload_length = formal_length - 1
+
+                if parse and self.raw:
+                    def parse_field(field, data):
+                        return data
+                elif parse:
+                    field_parser = self.parserclass(self, memofile)
+                    parse_field = field_parser.parse
                 else:
-                    skip_record(infile)
+                    parse_field = None
+
+                position = 0
+                while True:
+                    offset = self.header.headerlen + position * stride
+                    infile.seek(offset, os.SEEK_SET)
+                    marker = infile.read(1)
+
+                    if marker == b'' or marker == b'\x1a':
+                        return
+
+                    if marker not in (b' ', b'*'):
+                        diagnostic = self._report_record_diagnostic(
+                            INVALID_MARKER,
+                            position,
+                            offset,
+                            marker,
+                            formal_length,
+                            1)
+                        yield PhysicalRecord(
+                            position + 1,
+                            position,
+                            offset,
+                            marker,
+                            INVALID_MARKER,
+                            False,
+                            False,
+                            None,
+                            None,
+                            diagnostic)
+                        position += 1
+                        continue
+
+                    payload = infile.read(payload_length)
+                    received_length = 1 + len(payload)
+
+                    if len(payload) < payload_length:
+                        diagnostic = self._report_record_diagnostic(
+                            INCOMPLETE,
+                            position,
+                            offset,
+                            marker,
+                            formal_length,
+                            received_length)
+                        raw_record = marker + payload \
+                            if include_raw else None
+                        yield PhysicalRecord(
+                            position + 1,
+                            position,
+                            offset,
+                            marker,
+                            INCOMPLETE,
+                            False,
+                            marker == b'*',
+                            None,
+                            raw_record,
+                            diagnostic)
+                        return
+
+                    raw_record = marker + payload if include_raw else None
+                    record_data = None
+
+                    if parse:
+                        items = []
+                        field_data = b''
+                        cursor = 0
+
+                        for field in self.fields:
+                            field_size = field.length
+                            field_data = payload[
+                                cursor:cursor + field_size]
+                            cursor += field_size
+                            items.append((
+                                field.name,
+                                parse_field(field, field_data)))
+
+                        record_data = recfactory(items)
+                        del items
+                        field_data = None
+
+                    state = ACTIVE if marker == b' ' else DELETED
+                    yield PhysicalRecord(
+                        position + 1,
+                        position,
+                        offset,
+                        marker,
+                        state,
+                        True,
+                        marker == b'*',
+                        record_data,
+                        raw_record,
+                        None)
+                    position += 1
+        finally:
+            if memofile is not None:
+                memofile._close()
 
     def __iter__(self):
         if self.loaded:

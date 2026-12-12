@@ -7,6 +7,11 @@ Release History
 (Next Version)
 ^^^^^^^^^^^^^^^^^^
 
+* Added ``DBF.scan()`` and ``scan_dbf()`` for streaming physical record
+  positions with configurable fixed tail padding. Complete active and
+  deleted records are separated from truncated tail positions, which now
+  carry locatable diagnostics and are not counted as complete records.
+
 * records are now returned ``dict`` instead of ``collections.OrderedDict``
   in Python 3.7 and up (as well as CPython 3.6) since normal Python
   dictionaries are now ordered.
