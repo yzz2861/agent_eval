@@ -74,7 +74,7 @@ class ConsolePacketSink(Elaboratable):
         self.max_packet_size = max_packet_size
 
         self.reset = ControlSignal()
-        self.write_pointer = StatusSignal(range(self.max_packet_size))
+        self.write_pointer = StatusSignal(range(self.max_packet_size + 1))
         self.packet_done = StatusSignal()
         self.memory = SocMemory(
             shape=len(input.payload), depth=self.max_packet_size,
