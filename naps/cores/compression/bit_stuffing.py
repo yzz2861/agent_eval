@@ -26,39 +26,75 @@ class BitStuffer(Elaboratable):
 
         output_width = len(self.output.payload)
 
-        shift_register = Signal(len(self.input.payload) + output_width)
-        input_read = (self.input.ready & self.input.valid)
-        output_write = (self.output.ready & self.output.valid)
-        current_bits_in_shift_register = Signal(range(len(shift_register)))
-        flush = Signal()
+        shift_register = Signal(output_width)
+        current_bits_in_shift_register = Signal(range(output_width + 1))
+        short_last_pending = Signal()
+        fifo_payload = Array(Signal(output_width, name=f"fifo_payload_{i}") for i in range(2))
+        fifo_last = Array(Signal(name=f"fifo_last_{i}") for i in range(2))
+        fifo_write_pointer = Signal()
+        fifo_read_pointer = Signal()
+        fifo_level = Signal(range(3))
 
-        with m.If(input_read & ~output_write):
-            with m.If(self.input.last):
-                m.d.sync += flush.eq(1)
-            m.d.sync += current_bits_in_shift_register.eq(current_bits_in_shift_register + self.input.current_width)
-            m.d.sync += shift_register.eq((self.input.payload << current_bits_in_shift_register) | shift_register)
-        with m.Elif(~input_read & output_write):
-            with m.If(flush & (current_bits_in_shift_register <= output_width)):
-                m.d.sync += flush.eq(0)
+        input_width = len(self.input.payload)
+        input_mask = Signal(input_width)
+        m.d.comb += input_mask.eq(
+            ((1 << input_width) - 1) >> (input_width - self.input.current_width)
+        )
+        input_payload = Signal(input_width)
+        m.d.comb += input_payload.eq(self.input.payload & input_mask)
+
+        next_bits = current_bits_in_shift_register + self.input.current_width
+        output_word = (shift_register | (input_payload << current_bits_in_shift_register))[:output_width]
+        fifo_full = fifo_level == 2
+        output_write = self.output.valid & self.output.ready
+        input_read = self.input.valid & self.input.ready
+        produces_full_word = input_read & (next_bits >= output_width)
+        produces_short_last = input_read & self.input.last & (next_bits < output_width)
+        flushes_short_last = short_last_pending & ~input_read & (~fifo_full | output_write)
+        produces_output_word = produces_full_word | produces_short_last | flushes_short_last
+
+        m.d.comb += self.output.valid.eq(fifo_level != 0)
+        m.d.comb += self.output.payload.eq(fifo_payload[fifo_read_pointer])
+        m.d.comb += self.output.last.eq(fifo_last[fifo_read_pointer])
+        m.d.comb += self.input.ready.eq((~fifo_full | output_write) & ~short_last_pending)
+
+        with m.If(produces_full_word | produces_short_last):
+            m.d.sync += fifo_payload[fifo_write_pointer].eq(output_word)
+            m.d.sync += fifo_last[fifo_write_pointer].eq(produces_short_last)
+            m.d.sync += fifo_write_pointer.eq(~fifo_write_pointer)
+            with m.If(produces_short_last):
                 m.d.sync += current_bits_in_shift_register.eq(0)
-            m.d.sync += current_bits_in_shift_register.eq(current_bits_in_shift_register - output_width)
-            m.d.sync += shift_register.eq(shift_register[output_width:])
-        with m.Elif(input_read & output_write):
-            with m.If(self.input.last):
-                m.d.sync += flush.eq(1)
-            m.d.sync += current_bits_in_shift_register.eq(current_bits_in_shift_register + self.input.current_width - output_width)
-            m.d.sync += shift_register.eq((self.input.payload << (current_bits_in_shift_register - output_width).as_unsigned()) | (shift_register >> output_width))
+                m.d.sync += shift_register.eq(0)
+                m.d.sync += short_last_pending.eq(0)
+            with m.Else():
+                m.d.sync += current_bits_in_shift_register.eq(next_bits - output_width)
+                with m.If(current_bits_in_shift_register == 0):
+                    m.d.sync += shift_register.eq(input_payload[:output_width])
+                with m.Else():
+                    m.d.sync += shift_register.eq(
+                        (input_payload >> (output_width - current_bits_in_shift_register))
+                        | (shift_register >> output_width)
+                    )
+                m.d.sync += short_last_pending.eq(self.input.last)
+        with m.Elif(flushes_short_last):
+            m.d.sync += fifo_payload[fifo_write_pointer].eq(shift_register)
+            m.d.sync += fifo_last[fifo_write_pointer].eq(1)
+            m.d.sync += fifo_write_pointer.eq(~fifo_write_pointer)
+            m.d.sync += current_bits_in_shift_register.eq(0)
+            m.d.sync += shift_register.eq(0)
+            m.d.sync += short_last_pending.eq(0)
+        with m.Elif(input_read):
+            m.d.sync += current_bits_in_shift_register.eq(next_bits)
+            m.d.sync += shift_register.eq(
+                (input_payload << current_bits_in_shift_register) | shift_register
+            )
 
-        with m.If(flush & (current_bits_in_shift_register <= output_width)):
-            m.d.comb += self.output.last.eq(1)
-        m.d.comb += self.output.payload.eq(shift_register[:output_width])
-        m.d.comb += self.output.valid.eq((current_bits_in_shift_register >= output_width) | flush)
-
-        # do not accept a zero lenght packet if we are already presenting a valid output as this could
-        # change the last signal of an ongoing transaction.
-        with m.If((self.input.current_width == 0) & (current_bits_in_shift_register >= output_width)):
-            m.d.comb += self.input.ready.eq(0)
-        with m.Else():
-            m.d.comb += self.input.ready.eq(((len(shift_register) - current_bits_in_shift_register) >= len(self.input.payload)) & ~self.output.last)
+        with m.If(produces_output_word & ~output_write):
+            m.d.sync += fifo_level.eq(fifo_level + 1)
+        with m.Elif(~produces_output_word & output_write):
+            m.d.sync += fifo_level.eq(fifo_level - 1)
+            m.d.sync += fifo_read_pointer.eq(~fifo_read_pointer)
+        with m.Elif(produces_output_word & output_write):
+            m.d.sync += fifo_read_pointer.eq(~fifo_read_pointer)
 
         return m
