@@ -102,37 +102,44 @@ class TXDatapath(LiteXModule):
 
 class RXAligner(LiteXModule):
     """
-    This module aligns the data stream. When shifting is enabled, this module stops forwarding data
-    from `sink` to `source` while accepting and ignoring new data on the `sink`.
+    This module aligns the data stream by removing one data element from the stream for every
+    accepted shift request. Requests are counted while training is active and up to
+    ``max_pending_requests`` requests can be queued while no data is available. Further requests
+    are ignored once the queue is full.
 
-    This module guarantees the removal of one data element (phy_dw bits) from the stream when
-    shift_inc is asserted for one cycle.
-
-    There must be data on the stream between successive shift_inc operations, otherwise this module
-    will shift less than expected.
+    Pending requests are cleared when training is inactive, so requests from a previous training
+    session never consume normal data after the next link becomes ready.
 
      * ``phy_dw`` the width of the data signal.
-     * ``shift_inc`` enable the shifting if != 0
+     * ``shift_inc`` requests removal of one data element when asserted for one cycle.
+     * ``training`` keeps the current request balance while high and clears it when low.
     """
-    def __init__(self, phy_dw, shift_inc=None):
+    def __init__(self, phy_dw, shift_inc=None, training=None, max_pending_requests=8):
         self.shift_inc = Signal() if shift_inc is None else shift_inc
+        self.training  = Signal(reset=1) if training is None else training
         self.sink      = sink   = stream.Endpoint([("data", phy_dw)])
         self.source    = source = stream.Endpoint([("data", phy_dw)])
 
         # # #
 
-        _shift = Signal()
+        pending = Signal(max=max_pending_requests + 1)
+        request = self.shift_inc & self.training
+        consume = sink.valid & sink.ready & (pending != 0)
         self.sync += [
-            If(self.shift_inc,
-                _shift.eq(1)
-            ).Elif(sink.valid & sink.ready,
-                _shift.eq(0)
+            If(~self.training,
+                pending.eq(0)
+            ).Else(
+                If(request & ~consume & (pending != max_pending_requests),
+                    pending.eq(pending + 1)
+                ).Elif(consume & ~request & (pending != 0),
+                    pending.eq(pending - 1)
+                )
             )
         ]
 
         self.comb += [
             sink.connect(source),
-            If(_shift,
+            If(pending != 0,
                 source.valid.eq(0),
                 sink.ready.eq(1),
             )
@@ -141,7 +148,7 @@ class RXAligner(LiteXModule):
 # RXDatapath ---------------------------------------------------------------------------------------
 
 class RXDatapath(LiteXModule):
-    def __init__(self, phy_dw, with_scrambling=False):
+    def __init__(self, phy_dw, with_scrambling=False, training=None):
         self.shift_inc  = shift_inc  = Signal()
         self.sink       = sink       = stream.Endpoint([("data", phy_dw)])
         self.source     = source     = stream.Endpoint([("data", 32)])
@@ -156,7 +163,7 @@ class RXDatapath(LiteXModule):
 
         # Aligner.
         # --------
-        self.aligner = aligner = RXAligner(phy_dw, shift_inc)
+        self.aligner = aligner = RXAligner(phy_dw, shift_inc, training=training)
 
         # Converter.
         # ----------

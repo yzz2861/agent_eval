@@ -29,6 +29,7 @@ class TestSERWBPHY(unittest.TestCase):
             with self.subTest(device=device):
                 phy = SERWBPHY(device, pads, mode="master")
                 self.assertIsInstance(phy.serdes, serdes_cls)
+                self.assertIs(phy.serdes.rx.datapath.aligner.training, phy.training)
 
 if __name__ == "__main__":
     unittest.main()

@@ -220,6 +220,8 @@ class SERWBPHY(SERWBPHYBase):
 
         # # #
 
+        self.training = training = Signal()
+
         # SerDes.
         # -------
 
@@ -227,13 +229,14 @@ class SERWBPHY(SERWBPHYBase):
         if device[:4] in ["xcku", "xcvu", "xczu", "xcau"]:
             assert clk_ratio == "1:1"
             taps = 512
-            self.serdes = KUSerdes(pads, mode, usp=usp or (device[:4] == "xcau"))
+            self.serdes = KUSerdes(pads, mode, usp=usp or (device[:4] == "xcau"),
+                training=training)
 
         # Xilinx 7-Series.
         elif device[:4] in ["xc7a", "xc7k", "xc7v", "xc7z", "xc7s"]:
             assert clk_ratio == "1:1"
             taps = 32
-            self.serdes = S7Serdes(pads, mode)
+            self.serdes = S7Serdes(pads, mode, training=training)
 
         # Efinix Titanium.
         elif device[:2] == "Ti":
@@ -242,6 +245,7 @@ class SERWBPHY(SERWBPHYBase):
                 clk       = clk,
                 clk4x     = clk4x,
                 clk_ratio = clk_ratio,
+                training  = training,
             )
 
         # Efinix Trion (T4 to T120, Titanium being Ti).
@@ -252,7 +256,8 @@ class SERWBPHY(SERWBPHYBase):
                 clk4x          = clk4x,
                 clk_ratio      = clk_ratio,
                 clk_delay_taps = clk_delay_taps,
-                rx_delay_taps  = rx_delay_taps
+                rx_delay_taps  = rx_delay_taps,
+                training       = training,
             )
         else:
             raise NotImplementedError
@@ -260,6 +265,7 @@ class SERWBPHY(SERWBPHYBase):
         # SerDes Init.
         # ------------
         self.init = _SerdesInit(self.serdes, taps, init_timeout, clk_ratio, mode=mode)
+        self.comb += training.eq(~self.init.ready)
 
         # SerDes Control.
         # ---------------

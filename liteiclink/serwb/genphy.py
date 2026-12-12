@@ -77,7 +77,7 @@ class _SerdesTX(LiteXModule):
 # SerDes RX ----------------------------------------------------------------------------------------
 
 class _SerdesRX(LiteXModule):
-    def __init__(self, pads):
+    def __init__(self, pads, training=None):
         # Control.
         self.shift = shift = Signal(6)
 
@@ -102,7 +102,7 @@ class _SerdesRX(LiteXModule):
 
         # Datapath.
         # ---------
-        self.datapath = datapath = RXDatapath(1)
+        self.datapath = datapath = RXDatapath(1, training=training)
         self.comb += [
             datapath.sink.valid.eq(1),
             datapath.sink.data.eq(data),
@@ -116,11 +116,11 @@ class _SerdesRX(LiteXModule):
 
 @ResetInserter()
 class _Serdes(LiteXModule):
-    def __init__(self, pads, mode="master"):
+    def __init__(self, pads, mode="master", training=None):
         if hasattr(pads, "clk") or hasattr(pads, "clk_p"):
             self.clocking = _SerdesClocking(pads, mode)
         self.tx = _SerdesTX(pads)
-        self.rx = _SerdesRX(pads)
+        self.rx = _SerdesRX(pads, training=training)
 
 
 # SerDes Initialization/Synchronisation ------------------------------------------------------------
@@ -255,11 +255,13 @@ class SERWBPHY(SERWBPHYBase):
 
         # SerDes.
         # -------
-        self.serdes = _Serdes(pads, mode)
+        self.training = training = Signal()
+        self.serdes = _Serdes(pads, mode, training=training)
 
         # SerDes Init.
         # ------------
         self.init = _SerdesInit(self.serdes, init_timeout, mode=mode)
+        self.comb += training.eq(~self.init.ready)
 
         # SerDes Control.
         # ---------------

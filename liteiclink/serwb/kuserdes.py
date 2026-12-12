@@ -107,7 +107,7 @@ class _KUSerdesTX(LiteXModule):
 # KU SerDes RX -------------------------------------------------------------------------------------
 
 class _KUSerdesRX(LiteXModule):
-    def __init__(self, pads, usp=False):
+    def __init__(self, pads, usp=False, training=None):
         # Control.
         self.delay_rst = delay_rst = Signal()
         self.delay_inc = delay_inc = Signal()
@@ -168,7 +168,7 @@ class _KUSerdesRX(LiteXModule):
 
         # Datapath.
         # ---------
-        self.datapath = datapath = RXDatapath(8)
+        self.datapath = datapath = RXDatapath(8, training=training)
 
         # Bit-level alignment with BitSlip, word-level alignment (every 8 shifts) in datapath.
         self.bitslip = bitslip = BitSlip(8)
@@ -195,9 +195,9 @@ class _KUSerdesRX(LiteXModule):
 
 @ResetInserter()
 class KUSerdes(LiteXModule):
-    def __init__(self, pads, mode="master", usp=False):
+    def __init__(self, pads, mode="master", usp=False, training=None):
         assert mode in ["master", "slave"]
         if hasattr(pads, "clk_p"):
             self.clocking = _KUSerdesClocking(pads, mode, usp=usp)
         self.tx       = _KUSerdesTX(pads, usp=usp)
-        self.rx       = _KUSerdesRX(pads, usp=usp)
+        self.rx       = _KUSerdesRX(pads, usp=usp, training=training)

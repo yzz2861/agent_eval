@@ -118,7 +118,7 @@ class _S7SerdesTX(LiteXModule):
 # S7 SerDes RX -------------------------------------------------------------------------------------
 
 class _S7SerdesRX(LiteXModule):
-    def __init__(self, pads):
+    def __init__(self, pads, training=None):
         # Control.
         self.delay_rst = delay_rst = Signal()
         self.delay_inc = delay_inc = Signal()
@@ -189,7 +189,7 @@ class _S7SerdesRX(LiteXModule):
 
         # Datapath.
         # ---------
-        self.datapath = datapath = RXDatapath(8)
+        self.datapath = datapath = RXDatapath(8, training=training)
         self.comb += [
             datapath.sink.valid.eq(1),
             datapath.sink.data.eq(data),
@@ -203,8 +203,8 @@ class _S7SerdesRX(LiteXModule):
 
 @ResetInserter()
 class S7Serdes(LiteXModule):
-    def __init__(self, pads, mode="master"):
+    def __init__(self, pads, mode="master", training=None):
         assert mode in ["master", "slave"]
         self.clocking = _S7SerdesClocking(pads, mode)
         self.tx       = _S7SerdesTX(pads)
-        self.rx       = _S7SerdesRX(pads)
+        self.rx       = _S7SerdesRX(pads, training=training)

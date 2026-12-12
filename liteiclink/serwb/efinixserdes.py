@@ -327,7 +327,8 @@ class _EfinixSerdesTX(LiteXModule):
 # Efinix SerDes RX ---------------------------------------------------------------------------------
 
 class _EfinixSerdesRX(LiteXModule):
-    def __init__(self, pads, clk="sys", clk4x="sys4x", clk_ratio="1:1", static_delay_taps=0):
+    def __init__(self, pads, clk="sys", clk4x="sys4x", clk_ratio="1:1", static_delay_taps=0,
+        training=None):
         # Control.
         self.delay_rst = delay_rst = Signal()
         self.delay_inc = delay_inc = Signal()
@@ -392,7 +393,7 @@ class _EfinixSerdesRX(LiteXModule):
 
         # Datapath.
         # ---------
-        self.datapath = datapath = RXDatapath(8)
+        self.datapath = datapath = RXDatapath(8, training=training)
         self.comb += [
             datapath.sink.valid.eq(phase == phase_sel),
             datapath.sink.data.eq(data),
@@ -408,10 +409,13 @@ class _EfinixSerdesRX(LiteXModule):
 
 @ResetInserter()
 class EfinixSerdes(LiteXModule):
-    def __init__(self, pads, mode="master", clk="sys", clk4x="sys4x", clk_ratio="1:1", clk_delay_taps=0, rx_delay_taps=0):
+    def __init__(self, pads, mode="master", clk="sys", clk4x="sys4x", clk_ratio="1:1",
+        clk_delay_taps=0, rx_delay_taps=0, training=None):
         assert clk_ratio in ["1:1", "1:2", "1:4"]
         clk   = {"master": clk,   "slave": "rx_clk"  }[mode]
         clk4x = {"master": clk4x, "slave": "rx_clk4x"}[mode]
         self.clocking = _EfinixSerdesClocking(pads, mode, clk, clk4x, clk_ratio, static_delay_taps=clk_delay_taps)
         self.tx       = _EfinixSerdesTX(pads, clk, clk4x, clk_ratio)
-        self.rx       = _EfinixSerdesRX(pads, clk, clk4x, clk_ratio, static_delay_taps=rx_delay_taps)
+        self.rx       = _EfinixSerdesRX(pads, clk, clk4x, clk_ratio,
+            static_delay_taps = rx_delay_taps,
+            training          = training)
