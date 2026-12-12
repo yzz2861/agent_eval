@@ -128,7 +128,7 @@ class TimingGenerator(Module):
     Generates the H/V timings of a frame.
     """
     def __init__(self, genlock_stream=None):
-        self.sink = sink = stream.Endpoint(frame_parameter_layout)   # "inputs" are the parameter layout (via CSR via initiator)
+        self.sink = sink = stream.Endpoint(frame_parameter_layout + frame_dma_layout)
         self.source = source = stream.Endpoint(frame_timing_layout)  # "outputs" are a frame timing layout
 
         # # #
@@ -139,6 +139,15 @@ class TimingGenerator(Module):
 
             hcounter = Signal(hbits)
             vcounter = Signal(vbits)
+            parameters = Record(frame_parameter_layout + frame_dma_layout)
+            frame_end = Signal()
+            parameters_valid = Signal()
+
+            # New mode parameters are committed only at a frame boundary.
+            self.comb += frame_end.eq(sink.valid & (
+                ~parameters_valid |
+                ((vcounter == parameters.vscan) &
+                 (hcounter == parameters.hscan))))
 
             self.comb += [
                 If(sink.valid,  # if the frame parameters are valid...
@@ -148,7 +157,17 @@ class TimingGenerator(Module):
                         source.de.eq(1),
                     )
                 ), ### but else...what? they don't revert to 0, so they stay "stuck" on when sink is invalid???
-                sink.ready.eq(source.ready & source.last)
+                sink.ready.eq(frame_end)
+            ]
+
+            self.sync += [
+                If(frame_end,
+                    parameters_valid.eq(1),
+                    [getattr(parameters, name).eq(getattr(sink, name))
+                     for name, _ in frame_parameter_layout],
+                    parameters.base.eq(sink.base),
+                    parameters.length.eq(sink.length)
+                )
             ]
 
             self.sync += \
@@ -156,18 +175,19 @@ class TimingGenerator(Module):
                     hactive.eq(0),
                     vactive.eq(0),
                     hcounter.eq(0),
-                    vcounter.eq(0)
-                ).Elif(source.ready,  # otherwise, if the thing downstream from us is ready...
+                    vcounter.eq(0),
+                    parameters_valid.eq(0)
+                ).Else(
                     source.last.eq(0),  # self.sync is blocking, so this will get over-ridden later as needed
                     hcounter.eq(hcounter + 1),
 
                     If(hcounter == 0, hactive.eq(1)),
-                    If(hcounter == sink.hres, hactive.eq(0)),  # sink is our "input" of parameters
-                    If(hcounter == sink.hsync_start, source.hsync.eq(1)),
-                    If(hcounter == sink.hsync_end, source.hsync.eq(0)),
-                    If(hcounter == sink.hscan,  # if we hit the end of the line
+                    If(hcounter == parameters.hres, hactive.eq(0)),
+                    If(hcounter == parameters.hsync_start, source.hsync.eq(1)),
+                    If(hcounter == parameters.hsync_end, source.hsync.eq(0)),
+                    If(hcounter == parameters.hscan,
                         hcounter.eq(0),  # reset the counter, overriding the +1 earlier coz this is a "blocking" syntax
-                        If(vcounter == sink.vscan,
+                        If(vcounter == parameters.vscan,
                             vcounter.eq(0),
                             source.last.eq(1)
                         ).Else(
@@ -176,13 +196,95 @@ class TimingGenerator(Module):
                     ),
 
                     If(vcounter == 0, vactive.eq(1)),
-                    If(vcounter == sink.vres, vactive.eq(0)),
-                    If(vcounter == sink.vsync_start, source.vsync.eq(1)),
-                    If(vcounter == sink.vsync_end, source.vsync.eq(0))
+                    If(vcounter == parameters.vres, vactive.eq(0)),
+                    If(vcounter == parameters.vsync_start, source.vsync.eq(1)),
+                    If(vcounter == parameters.vsync_end, source.vsync.eq(0))
                 )
         else:
             self.comb += genlock_stream.connect(self.source)
 
+
+
+class FixedTimingLineBuffer(Module):
+    """Map pixels to their active coordinate while keeping display timing fixed."""
+    def __init__(self, dw, hres, fill_data=0):
+        self.sink = sink = stream.Endpoint([("data", dw)])
+        self.timing_sink = timing_sink = stream.Endpoint(frame_timing_layout)
+        self.source = source = stream.Endpoint(video_out_layout(dw))
+
+        # # #
+
+        storage = Memory(dw, 2**hbits)  # One active line; only hres entries are addressed.
+        self.specials += storage
+        write_port = storage.get_port(write_capable=True)
+        read_port = storage.get_port(async_read=True)
+        self.specials += write_port, read_port
+
+        write_slot = Signal(hbits)
+        read_slot = Signal(hbits)
+        read_pixels = Signal(hbits)
+        timing_de = Signal()
+        timing_hsync = Signal()
+        timing_vsync = Signal()
+        timing_last = Signal()
+        write_data = Signal(dw)
+        underflow = Signal()
+        write_active = timing_sink.valid & timing_sink.de
+        read_active = timing_sink.valid & timing_de
+        line_last = read_pixels == (hres - 1)
+
+        self.comb += [
+            underflow.eq(write_active & ~sink.valid),
+            sink.ready.eq(write_active),
+            timing_sink.ready.eq(1),
+            write_data.eq(fill_data),
+            If(sink.valid,
+                write_data.eq(sink.data)
+            ),
+            write_port.adr.eq(write_slot),
+            write_port.dat_w.eq(write_data),
+            write_port.we.eq(write_active),
+            read_port.adr.eq(read_slot),
+
+            source.valid.eq(timing_sink.valid),
+            source.de.eq(timing_de),
+            source.hsync.eq(timing_hsync),
+            source.vsync.eq(timing_vsync),
+            source.last.eq(timing_last),
+            source.data.eq(read_port.dat_r)
+        ]
+
+        self.sync += [
+            timing_de.eq(timing_sink.de),
+            timing_hsync.eq(timing_sink.hsync),
+            timing_vsync.eq(timing_sink.vsync),
+            timing_last.eq(timing_sink.last)
+        ]
+
+        self.sync += \
+            If(~timing_sink.valid,
+                write_slot.eq(0),
+                read_slot.eq(0),
+                read_pixels.eq(0)
+            ).Else(
+                If(write_active,
+                    If(write_slot == (hres - 1),
+                        write_slot.eq(0)
+                    ).Else(
+                        write_slot.eq(write_slot + 1)
+                    )
+                ),
+
+                If(read_active,
+                    If(line_last,
+                        read_pixels.eq(0),
+                        read_slot.eq(0)
+                    ).Else(
+                        read_pixels.eq(read_pixels + 1),
+                        read_slot.eq(read_slot + 1)
+                    )
+                )
+            )
 
 
 modes_dw = {
@@ -217,47 +319,49 @@ class VideoOutCore(Module, AutoCSR):
         self.submodules.initiator = initiator = Initiator(cd)
         if genlock_stream == None:
             self.submodules.timing = timing = ClockDomainsRenamer(cd)(TimingGenerator())
+            self.submodules.dma = dma = ClockDomainsRenamer(cd)(DMAReader(dram_port, fifo_depth))
         else:
             self.submodules.timing = timing = ClockDomainsRenamer(cd)(TimingGenerator(genlock_stream))
-        self.submodules.dma = dma = ClockDomainsRenamer(cd)(DMAReader(dram_port, fifo_depth, genlock_stream))
+            self.submodules.dma = dma = ClockDomainsRenamer(cd)(DMAReader(dram_port, fifo_depth, genlock_stream))
+        if genlock_stream == None:
+            self.submodules.line_buffer = line_buffer = ClockDomainsRenamer(cd)(
+                FixedTimingLineBuffer(dram_port.dw, timing.parameters.hres))
 
         # ctrl path
-        self.comb += timing.sink.valid.eq(initiator.source.valid) # if the CSR FIFO data is valid, timing may proceed
-
         self.comb += [
-            # dispatch initiator parameters to timing & dma
-            dma.sink.valid.eq(initiator.source.valid),   # the DMA's parameter input "pushed" from the initiator, so connect the valids
-            initiator.source.ready.eq(timing.sink.ready), # timing's parameters come from initiator, but this is "pulled" by timing so connect readys
-
-            # combine timing and dma
-            source.valid.eq(timing.source.valid & (~timing.source.de | dma.source.valid)), # our output is valid only when timing's outputs are valid and (when the dma's output is valid or de is low)
-              # the "or de is low" thing seems like a hack to fix some edge case??
-            # flush dma/timing when disabled
-            If(~initiator.source.valid,  # if the initiator's (e.g. CSR) outputs aren't valid
-                timing.source.ready.eq(1), # force the outputs to 1 to keep the DMA running
-                dma.source.ready.eq(1)
-            ).Elif(source.valid & source.ready, # else if our DMA output stream has valid data, and is ready to accept addresses
-                timing.source.ready.eq(1),  # output stream of timing is ready to go, which kicks off the timing generator...
-                dma.source.ready.eq(timing.source.de | (mode == "raw"))  # and the DMA's DMAReader source ready is tied to the timing's DE signal
-            )
+            timing.sink.valid.eq(initiator.source.valid),
+            dma.sink.valid.eq(timing.parameters_valid),
+            initiator.source.ready.eq(timing.sink.ready)
         ]
 
         # data path
         self.comb += [
-            # dispatch initiator parameters to timing & dma
-            initiator.source.connect(timing.sink, keep=list_signals(frame_parameter_layout)), # initiator is a compound source, so use "keep" to demux. initiator sources config data to the timer
-            initiator.source.connect(dma.sink, keep=list_signals(frame_dma_layout)),  # the initiator sources parameters to the DMA, which are DMA layout config data
-
-            # combine timing and dma
-            source.de.eq(timing.source.de),  # manually assign this block's video de, hsync, vsync outputs,, to the respective timing or DMA outputs
-            source.hsync.eq(timing.source.hsync),
-            source.vsync.eq(timing.source.vsync),
-            source.data.eq(dma.source.data)
+            initiator.source.connect(timing.sink),
+            dma.sink.base.eq(timing.parameters.base),
+            dma.sink.length.eq(timing.parameters.length)
         ]
+
+        if genlock_stream == None:
+            self.comb += [
+                dma.source.connect(line_buffer.sink),
+                timing.source.connect(line_buffer.timing_sink),
+                line_buffer.source.connect(source)
+            ]
+        else:
+            self.comb += [
+                timing.source.ready.eq(1),
+                dma.source.ready.eq(timing.source.de | (mode == "raw")),
+                source.valid.eq(timing.source.valid & (~timing.source.de | dma.source.valid)),
+                source.de.eq(timing.source.de),
+                source.hsync.eq(timing.source.hsync),
+                source.vsync.eq(timing.source.vsync),
+                source.data.eq(dma.source.data)
+            ]
 
         # underflow detection
         underflow_enable = Signal()
         underflow_update = Signal()
+        underflow_event = Signal()
         underflow_counter = Signal(32)
         self.specials += MultiReg(self.underflow_enable.storage, underflow_enable)
         underflow_update_synchronizer = PulseSynchronizer("sys", cd)
@@ -266,10 +370,14 @@ class VideoOutCore(Module, AutoCSR):
             underflow_update_synchronizer.i.eq(self.underflow_update.re),
             underflow_update.eq(underflow_update_synchronizer.o)
         ]
+        if genlock_stream == None:
+            self.comb += underflow_event.eq(line_buffer.underflow)
+        else:
+            self.comb += underflow_event.eq(~source.valid)
         sync = getattr(self.sync, cd)
         sync += [
             If(underflow_enable,
-                If(~source.valid,  # count whenever the source isn't valid...
+                If(underflow_event,
                     underflow_counter.eq(underflow_counter + 1)
                 )
             ).Else(
