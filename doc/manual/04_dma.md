@@ -161,9 +161,9 @@ sizes, as the PHY reports them (see [The PHY contract](#core-phy-contract)). The
 `LitePCIeDMADescriptorSplitter`.
 
 The splitter increments the address by the request size at each step, and the last request takes
-the remainder. It does not check the 4 KiB boundaries that a request must not cross. A descriptor
-that starts on a 4 KiB boundary, as a buffer allocated in memory pages does, never makes a request
-cross one.
+the remainder. A step is also cut short at the next 4 KiB boundary when fewer bytes than the
+request size remain up to it, so no request ever crosses a 4 KiB boundary, wherever the
+descriptor starts.
 
 ## Writer {#dma-writer}
 

@@ -267,6 +267,9 @@ class LitePCIeDMADescriptorSplitter(LiteXModule):
     and Request Sizes are negotiated between the Host and the Device. Writes are limited to Maximum
     Payload Size, Reads are limited to Maximum Request Size. Each descriptor is then split in
     several shorter descriptors.
+
+    A TLP must also not cross a 4KB boundary, so a split is additionally inserted when the bytes
+    remaining up to the next 4KB boundary are less than the maximum size.
     """
     def __init__(self, max_size, address_width):
         # Stream Endpoints.
@@ -282,6 +285,27 @@ class LitePCIeDMADescriptorSplitter(LiteXModule):
         length      = Signal(24)
         length_next = Signal(24)
 
+        # Maximum Split Lengths (max_size, limited to not cross a 4KB boundary).
+        # -----------------------------------------------------------------------
+        def split_max_length(address):
+            boundary_remaining = Signal(13)
+            max_length         = Signal(13)
+            self.comb += [
+                boundary_remaining.eq(0x1000 - address[:12]),
+                If(boundary_remaining < max_size,
+                    max_length.eq(boundary_remaining)
+                ).Else(
+                    max_length.eq(max_size)
+                ),
+            ]
+            return max_length
+
+        address_next    = Signal(address_width)
+        sink_max_length = split_max_length(sink.address)   # Descriptor on the Sink.
+        max_length      = split_max_length(source.address) # Current split descriptor.
+        next_max_length = split_max_length(address_next)   # Next split descriptor.
+        self.comb += address_next.eq(source.address + max_length)
+
         # FSM.
         # ----
         self.fsm = fsm = FSM(reset_state="IDLE")
@@ -291,8 +315,8 @@ class LitePCIeDMADescriptorSplitter(LiteXModule):
             NextValue(source.last,  0),
             NextValue(source.address, sink.address),
             NextValue(length, sink.length),
-            If(sink.length > max_size,
-                NextValue(source.length, max_size)
+            If(sink.length > sink_max_length,
+                NextValue(source.length, sink_max_length)
             ).Else(
                 NextValue(source.last, 1),
                 NextValue(source.length, sink.length)
@@ -313,11 +337,11 @@ class LitePCIeDMADescriptorSplitter(LiteXModule):
                 # Clear first.
                 NextValue(source.first, 0),
                 # Update address.
-                NextValue(source.address, source.address + max_size),
+                NextValue(source.address, address_next),
                 # Update length/last.
                 NextValue(length, length_next),
-                If(length_next > max_size,
-                    NextValue(source.length, max_size)
+                If(length_next > next_max_length,
+                    NextValue(source.length, next_max_length)
                 ).Else(
                     NextValue(source.last, 1),
                     NextValue(source.length, length_next),
@@ -333,7 +357,7 @@ class LitePCIeDMADescriptorSplitter(LiteXModule):
                 )
             )
         )
-        self.comb += length_next.eq(length - max_size) # Outside of FSM for timings.
+        self.comb += length_next.eq(length - max_length) # Outside of FSM for timings.
 
 # LitePCIeDMAReader --------------------------------------------------------------------------------
 
