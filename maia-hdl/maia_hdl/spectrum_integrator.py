@@ -65,7 +65,9 @@ class SpectrumIntegrator(Elaboratable):
         When the abort signal is pulsed for at least one cycle, the current
         integration will finish when the end of the current FFT is reached.
     peak_detect : Signal(), in
-        Enables peak detect mode (instead of average power mode).
+        Enables peak detect mode (instead of average power mode). This signal
+        is sampled at the first valid input sample of each integration, so
+        changes take effect at the next integration boundary.
     clken : Signal(), in
         Clock enable.
     common_edge : Signal(), in
@@ -196,6 +198,15 @@ class SpectrumIntegrator(Elaboratable):
         pingpong = Signal()
         pingpong_delay = Signal(processing_delay, reset_less=False)
         pingpong_q = Signal(reset_less=False)
+        group_mode = Signal(init=0)
+        group_start = Signal(init=1)
+        # The mode is sampled at the first input sample of each integration.
+        # Delay it to align it with the cpwr input and with the write port.
+        # The extra valid clock accounts for group_mode itself being sampled
+        # on the first input sample of the integration.
+        cpwr_mode_delay = mem_delay + common_exp.delay - 1
+        write_mode_delay = processing_delay - 1
+        mode_delay = Signal(write_mode_delay)
         do_abort = Signal()
 
         with m.If(self.clken):
@@ -206,6 +217,12 @@ class SpectrumIntegrator(Elaboratable):
                 not_first_sum_delay.eq(
                     Cat(not_first_sum, not_first_sum_delay[:-1])),
             ]
+            with m.If(group_start):
+                m.d.sync += [
+                    group_mode.eq(self.peak_detect),
+                    group_start.eq(0),
+                ]
+            m.d.sync += mode_delay.eq(Cat(group_mode, mode_delay[:-1]))
 
             with m.If(self.input_last):
                 # An FFT vector ends
@@ -222,6 +239,7 @@ class SpectrumIntegrator(Elaboratable):
                         not_first_sum.eq(0),
                         pingpong.eq(~pingpong),
                         do_abort.eq(0),
+                        group_start.eq(1),
                     ]
 
         with m.If(self.abort):
@@ -268,7 +286,7 @@ class SpectrumIntegrator(Elaboratable):
 
             cpwr.clken.eq(self.clken),
             cpwr.common_edge.eq(self.common_edge),
-            cpwr.peak_detect.eq(self.peak_detect),
+            cpwr.peak_detect.eq(mode_delay[cpwr_mode_delay - 1]),
             cpwr.re_in.eq(common_exp.re_a_out),
             cpwr.im_in.eq(common_exp.im_a_out),
             cpwr.real_in.eq(common_exp.b_out),
@@ -286,7 +304,7 @@ class SpectrumIntegrator(Elaboratable):
             # In average mode, always write back to the BRAM. In peak detect
             # mode, only write back when the cpwr says that the new power is
             # greater than the one in the BRAM.
-            writeback.eq(~self.peak_detect | cpwr.is_greater),
+            writeback.eq(~mode_delay[write_mode_delay - 1] | cpwr.is_greater),
             wrports[0].en.eq((~pingpong_delay[-1]) & self.clken & writeback),
             wrports[1].en.eq(pingpong_delay[-1] & self.clken & writeback),
             self.rdata_value.eq(rdata[:self.sumw]),

@@ -180,7 +180,9 @@ class CpwrPeak(Elaboratable):
         real_in : Signal(signed(real_width)), in
             Real value to be added / maximized.
         peak_detect : Signal(), in
-            Enables peak detect mode (instead of average mode).
+            Enables peak detect mode (instead of average mode). The value is
+            sampled at the beginning of each sample, so it is constant for all
+            the DSP phases of that sample.
         out : Signal(signed(output_width)), out
             Output, formally either ``re_in**2 + im_in**2 + real_in``
             (in average mode) or ``re_in**2 + im_in**2`` (in peak detect mode),
@@ -369,6 +371,7 @@ class CpwrPeak(Elaboratable):
 
         common_edge_q = Signal()
         common_edge_qq = Signal()
+        peak_detect_q = Signal()
         out_prev = Signal(signed(self.outw), reset_less=True)
         is_greater_prev = Signal(reset_less=True)
         with m.If(self.clken):
@@ -377,7 +380,12 @@ class CpwrPeak(Elaboratable):
                 common_edge_qq.eq(common_edge_q),
             ]
             with m.If(self.common_edge):
-                m.d[self._3x] += is_greater_prev.eq(port_p[47])
+                m.d[self._3x] += [
+                    # Latch the mode at the beginning of the sample so that
+                    # all the DSP phases of a sample use the same mode.
+                    peak_detect_q.eq(self.peak_detect),
+                    is_greater_prev.eq(port_p[47]),
+                ]
             m.d.sync += [
                 out_prev.eq(port_p >> self.truncate),
                 self.out.eq(out_prev),
@@ -400,7 +408,7 @@ class CpwrPeak(Elaboratable):
                 opmode.eq(0b010_01_01),  # P + M
             ]
         with m.If(common_edge_q):
-            with m.If(self.peak_detect):
+            with m.If(peak_detect_q):
                 m.d.comb += [
                     # Z - (X + Y + CIN)
                     alumode.eq(0b0011),
@@ -410,7 +418,7 @@ class CpwrPeak(Elaboratable):
         with m.If(common_edge_qq):
             m.d.comb += [
                 # M (peak) or C + M (avg)
-                opmode.eq(Mux(self.peak_detect, 0b000_01_01, 0b011_01_01)),
+                opmode.eq(Mux(peak_detect_q, 0b000_01_01, 0b011_01_01)),
             ]
         return m
 
