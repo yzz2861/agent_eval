@@ -25,16 +25,17 @@ class _Sampler(LiteXModule):
         inc   = Signal(width)
         count = Signal(32)
 
-        # Use wrapping property of unsigned arithmeric to reset the counter at each cycle. Doing
+        # Use wrapping property of unsigned arithmetic to reset the counter at each cycle. Doing
         # it in FreqMeter clock domain would not be reliable.
         i_d = Signal(width)
         self.sync += i_d.eq(self.i)
         self.comb += inc.eq(self.i - i_d)
         self.sync += [
-            count.eq(count + inc),
             If(self.latch,
                 count.eq(0),
-                self.o.eq(count)
+                self.o.eq(count + inc)
+            ).Else(
+                count.eq(count + inc)
             )
         ]
 
@@ -53,9 +54,12 @@ class FreqMeter(LiteXModule):
         # Period generation
         period_done    = Signal()
         period_counter = Signal(32)
-        self.comb += period_done.eq(period_counter == period)
-        self.sync += period_counter.eq(period_counter + 1)
-        self.sync += If(period_done, period_counter.eq(0))
+        self.comb += period_done.eq(period_counter == period - 1)
+        self.sync += If(period_done,
+            period_counter.eq(0)
+        ).Else(
+            period_counter.eq(period_counter + 1)
+        )
 
         # Frequency measurement
         event_counter = ClockDomainsRenamer("fmeter")(GrayCounter(width))
