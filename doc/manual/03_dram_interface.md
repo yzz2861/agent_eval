@@ -173,10 +173,13 @@ In LiteDRAM, the defaults of the table are set by `litedram/init.py`; a PHY can 
 (`rtt_nom`, `rtt_wr`, `ron` in its settings). With the DRAM DLL off, a DDR3 mode for low
 clock rates that the GW5A PHY offers (`dll_off`), both terminations are disabled.
 
-The ODT pin is driven statically by default. With `with_dynamic_odt` (DDR3, single rank), the
-controller raises ODT only around writes, so the DRAM terminations are off during reads
-([Dynamic ODT](#ctrl-dynamic-odt)). The FPGA side termination is part of the I/O standards of the
-platform file, not of LiteDRAM.
+The ODT pins are driven statically by default, on every rank and every DFI phase. With
+`with_dynamic_odt` on DDR3, the controller raises the ODT bit of the CS-selected rank only around
+valid writes and holds it for `dynamic_odt_hold` DRAM clocks. `dynamic_odt_ranks` selects a static
+target mask or rank list; `None` follows the write chip select. Windows from writes on different
+ranks or different DFI phases merge on the affected ODT bits, while reads and non-write commands
+do not start a window. See [Dynamic ODT](#ctrl-dynamic-odt). The FPGA side termination is part of
+the I/O standards of the platform file, not of LiteDRAM.
 
 ## ZQ calibration {#iface-zq}
 

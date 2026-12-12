@@ -77,7 +77,7 @@ groups the files by area.
 
 | Area | Test files |
 |-------------------------|---------------------------------------------------------------------------------|
-| Controller | `test_bankmachine`, `test_shared_bankmachines`, `test_multiplexer`, `test_command_chooser`, `test_steerer`, `test_refresh`, `test_controller`, `test_controller_timing`, `test_timing`, `test_dynamic_odt`, `test_bandwidth`, `test_crossbar` |
+| Controller | `test_bankmachine`, `test_shared_bankmachines`, `test_multiplexer`, `test_command_chooser`, `test_steerer`, `test_refresh`, `test_controller`, `test_controller_timing`, `test_timing`, `test_dynamic_odt`, `test_dynamic_odt_multirank`, `test_bandwidth`, `test_crossbar` |
 | Frontends | `test_adapter`, `test_wishbone`, `test_axi`, `test_avalon`, `test_dma`, `test_dma_byte_enable`, `test_fifo`, `test_bist`, `test_ecc` |
 | DFI and ECC | `test_dfi`, `test_dfii`, `test_dfi_ecc` |
 | PHYs | `test_gensdrphy`, `test_s6ddrphy`, `test_s7ddrphy`, `test_usddrphy`, `test_ecp5ddrphy`, `test_nxddrphy`, `test_gw2ddrphy`, `test_gw5ddrphy`, `test_rpcphy`, `test_ddr3_phy_settings`, `test_phy_utils`, `test_sim_utils` |

@@ -185,11 +185,21 @@ initialization, and the PHY latencies account for them.
 
 By default the controller asserts ODT all the time, on every rank. The DRAM termination is then on
 during reads too, which the JEDEC rules forbid when RTT_NOM or RTT_WR are enabled. Dynamic ODT
-(`with_dynamic_odt`) asserts ODT only with each WR and holds it for 6 DRAM clocks, as ODTH8
-requires.
+(`with_dynamic_odt=True`) drives one ODT bit per rank. A valid WR on a DFI phase starts a window
+of `dynamic_odt_hold` DRAM clocks on the rank selected by `cs_n`. The default hold is 6 clocks for
+DDR3 BL8 and ODTH8. A two-phase DFI scan can use 3 clocks to check the physical phase alignment.
+The window starts on the write phase and its tail carries across system cycles through a small
+per-rank counter.
 
-Dynamic ODT works with DDR3 on a single rank. The read to write and write to read turnarounds keep
-the termination off from before the read preamble to after the read postamble.
+Writes to different ranks drive different ODT bits. Writes in different DFI phases of one system
+cycle, or overlapping windows, merge with OR and the longest remaining hold. Read commands and
+NOP or other non-write opcodes do not generate ODT. `dynamic_odt_ranks` accepts a bit mask or an
+iterable of rank indices to restrict the dynamic targets; `dynamic_odt_targets` is an alias. The
+logic adds no command queue or handshake and does not change the command timing.
+
+The steerer covers two DFI phases with 2 or 4 ranks and a fixed 3-clock hold. The read to write
+and write to read turnarounds keep the termination off from before the read preamble to after the
+read postamble for the controller traffic.
 
 ## Bandwidth monitor {#ctrl-bandwidth}
 
@@ -218,7 +228,10 @@ but `refresh_cls` as YAML keys ([Build options](#build-options)). The table belo
 | `refresh_cls` | `Refresher` | Class of the refresher |
 | `refresh_zqcs_freq` | `1e0` | ZQCS frequency in Hz |
 | `refresh_postponing` | `1` | Refreshes grouped per request, 8 at most |
-| `with_dynamic_odt` | `False` | ODT only around writes, DDR3 single rank |
+| `with_dynamic_odt` | `False` | ODT around writes, DDR3; per-rank windows |
+| `dynamic_odt_hold` | `6` | ODT window length in DRAM clocks |
+| `dynamic_odt_ranks` | `None` | Rank mask or list for dynamic ODT targets; `None` follows CS |
+| `dynamic_odt_targets` | `None` | Alias of `dynamic_odt_ranks` |
 | `with_auto_precharge` | `True` | Close the row with the CAS when the next request misses |
 | `address_mapping` | `"ROW_BANK_COL"` | Address mapping, the only one |
 | `bank_byte_alignment` | `0` | Minimum byte distance between bank changes |

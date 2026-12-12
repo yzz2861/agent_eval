@@ -18,7 +18,7 @@ from test.common import CmdRequestRWDriver
 
 
 class SteererDUT(Module):
-    def __init__(self, nranks, dfi_databits, nphases):
+    def __init__(self, nranks, dfi_databits, nphases, odt_hold=None, odt_ranks=None):
         a, ba         = 13, 3
         nop           = Record(cmd_request_layout(a=a, ba=ba))
         choose_cmd    = stream.Endpoint(cmd_request_rw_layout(a=a, ba=ba))
@@ -28,7 +28,8 @@ class SteererDUT(Module):
         self.commands = [nop, choose_cmd, choose_req, refresher_cmd]
         self.dfi = dfi.Interface(addressbits=a, bankbits=ba, nranks=nranks, databits=dfi_databits,
                                  nphases=nphases)
-        self.submodules.steerer = _Steerer(self.commands, self.dfi)
+        self.submodules.steerer = _Steerer(self.commands, self.dfi,
+                                           odt_hold=odt_hold, odt_ranks=odt_ranks)
 
         # NOP is not an endpoint and does not have is_* signals
         self.drivers = [CmdRequestRWDriver(req, i, ep_layout=i != 0, rw_layout=i != 0)
@@ -225,8 +226,8 @@ class TestSteerer(unittest.TestCase):
         run_simulation(dut, main_generator(dut))
 
     def test_odt_high_all_ranks(self):
-        # ODT should be 1 for all phases and ranks at all times.
-        #  NOTE: only until dynamic ODT is implemented.
+        # The default steerer uses static ODT on every phase and rank. Dynamic per-rank
+        # windows are covered by test_dynamic_odt_multirank.
         def main_generator(dut):
             yield dut.steerer.sel[0].eq(STEER_CMD)
             yield dut.steerer.sel[1].eq(STEER_NOP)

@@ -128,8 +128,14 @@ self.add_sdram("sdram",
     phy              = self.ddrphy,
     module           = MT41K128M16(sys_clk_freq, "1:4"),
     with_dynamic_odt = True,
+    dynamic_odt_hold = 6,
+    dynamic_odt_ranks = None,
     with_bandwidth   = True)
 ```
+
+Set `dynamic_odt_hold` to the ODTH value required by the DRAM speed grade. Set
+`dynamic_odt_ranks` to a rank mask or rank list when only selected ODT pins are dynamic;
+`None` pulses the ODT bit of the rank selected by each write chip select.
 
 `with_ecc=True` adds the SECDED ECC at DFI level, for PHYs with a ninth byte lane (72-bit
 interfaces). The main RAM then holds 64 data bits per 72-bit beat.

@@ -139,7 +139,10 @@ file; `add_sdram` takes them as keyword arguments or as a `controller_settings` 
 | `refresh_cls` | `Refresher` | Class of the refresher |
 | `refresh_zqcs_freq` | `1e0` | Frequency of the ZQ short calibrations, in Hz |
 | `refresh_postponing` | `1` | Refreshes that can be postponed and issued together |
-| `with_dynamic_odt` | `False` | ODT only around writes (DDR3, single rank) |
+| `with_dynamic_odt` | `False` | ODT around writes (DDR3; multi-rank capable) |
+| `dynamic_odt_hold` | `6` | ODT window length in DRAM clocks |
+| `dynamic_odt_ranks` | `None` | Rank mask/list for dynamic ODT targets; `None` follows CS |
+| `dynamic_odt_targets` | `None` | Alias of `dynamic_odt_ranks` |
 | `with_auto_precharge` | `True` | Auto-precharge after reads and writes |
 | `address_mapping` | `ROW_BANK_COL` | Address mapping, the only one available |
 | `bank_byte_alignment` | `0` | Minimum byte distance between bank changes |

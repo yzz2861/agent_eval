@@ -49,9 +49,13 @@ class ControllerSettings(Settings):
         refresh_postponing  = 1,              # Maximum number of refresh postponements allowed.
 
         # ODT.
-        with_dynamic_odt    = False,          # Drive ODT only around WRITEs (DDR3, nranks=1) instead
-                                              # of statically: the DRAM termination (RTT_NOM/RTT_WR)
+        with_dynamic_odt    = False,          # Drive ODT only around WRITEs (DDR3) instead of
+                                              # statically: the DRAM termination (RTT_NOM/RTT_WR)
                                               # is then off during READs, as the JEDEC requires.
+        dynamic_odt_hold    = 6,             # ODT window length in DRAM clocks (ODTH8 for DDR3 BL8).
+        dynamic_odt_ranks   = None,           # None: ODT follows the WRITE's CS-selected rank;
+                                              # otherwise a rank bit mask or iterable of rank indices.
+        dynamic_odt_targets = None,           # Alias of dynamic_odt_ranks for explicit target masks.
 
         # Streaming: issue consecutive reads/writes back to back when the memory allows it, without
         # the usual command to command delay (only RPC for now: Address Streaming, a read/write
