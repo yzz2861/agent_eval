@@ -47,3 +47,26 @@ def test_nothing_reaches_the_data_file_before_a_checkpoint(tmp_path):
     tree = BTree(str(path), val_size=4)
     tree.insert(1, val(1))
     assert path.stat().st_size == 0
+
+
+def test_internal_nodes_split_recursively(tmp_path):
+    path = tmp_path / "deep.db"
+    tree = BTree(str(path), val_size=4)
+    tree.max_leaf_cells = 5
+    tree.max_internal_cells = 3
+    keys = random.Random(7).sample(range(1, 100_000), 1_000)
+
+    for key in keys:
+        tree.insert(key, val(key))
+
+    for key in keys:
+        assert bytes(tree.search(key)) == val(key)
+    assert tree.search(100_001) is None
+
+    tree.pager.checkpoint()
+    tree.close()
+
+    reopened = BTree(str(path), val_size=4)
+    for key in keys:
+        assert bytes(reopened.search(key)) == val(key)
+    assert reopened.search(100_001) is None

@@ -50,7 +50,7 @@ flowchart TD
 | Component | What it does |
 | :-- | :-- |
 | **Pager** (`pydb/pager.py`) | Splits the file into strict **8192-byte pages**, keeps them in an in-memory page cache, and is the *only* component that talks to the data files. Checkpoints by write-new-file + atomic rename. |
-| **B-Tree** (`pydb/btree.py`) | 4-byte integer keys, fixed-size values. Leaf splits with root promotion; the root stays on page 0. |
+| **B-Tree** (`pydb/btree.py`) | 4-byte integer keys, fixed-size values. Leaf and internal nodes split recursively; the root stays on page 0 while the tree can grow beyond two levels. |
 | **Primary tree** | Clustered index: `ID` → the full 291-byte row (`ID(4) + username(32) + email(255)`). |
 | **Secondary index** | A second B-Tree mapping `CRC32(email)` → primary `ID`, turning an O(N) scan over emails into an **O(log N)** lookup. Lookups re-check the email on the row, because the index stores a hash. |
 | **WAL** (`pydb/wal.py`) | Append-only JSON lines; `START`/`COMMIT` records flushed with `os.fsync()`. A torn final record from a crash mid-append is ignored. |
@@ -63,12 +63,13 @@ pip install pytest
 pytest
 ```
 
-20 tests, run in CI on Python 3.9 and 3.12. The ones that matter most:
+22 tests, run in CI on Python 3.9 and 3.12. The ones that matter most:
 
 - **`kill -9` mid-workload** (`tests/test_crash_recovery.py`): a child process inserts rows and acknowledges each on stdout; the test sends `SIGKILL` after 1, 40 and 250 acknowledgements, reopens the database and asserts that every acknowledged insert is present through both trees, and that at most the one in-flight insert exists beyond that — whole or absent, never partial.
 - **Crash inside a checkpoint**: the process is killed between checkpointing the two trees, and again after both but before the WAL is truncated. All 300 rows must come back.
 - **WAL edge cases** (`tests/test_wal.py`): a `START` with no `COMMIT` is discarded; a torn final record is ignored; a second restart after recovery has nothing left to redo.
-- **B-Tree** (`tests/test_btree.py`): 600 random keys across many leaf splits, replace-on-duplicate, persistence across a checkpoint and reopen.
+- **B-Tree** (`tests/test_btree.py`): 600 random keys across many leaf splits, replace-on-duplicate, persistence across a checkpoint and reopen, plus forced recursive internal-node splits.
+- **14k-scale recovery** (`tests/test_scale_recovery.py`): a 14,000-row checkpoint accepts 500 more unique users and is crashed before both query views are checkpointed. Two reopens return all 14,500 rows through both entries and matching empty results; the measured second cold open reads at most 24 data and index pages.
 
 These tests exist because the first version got this wrong: it flushed pages in place only on a clean exit and replayed only *uncommitted* transactions, so killing the process lost every committed insert since the last clean shutdown. A `kill -9` test exposed it.
 
@@ -137,7 +138,7 @@ Being honest about scope is part of the exercise:
 - [ ] **Checkpoint rewrites the whole file** and the page cache never evicts, so the database has to fit in memory (capped at 5,000 pages ≈ 40 MB per file). Next: dirty-page tracking and a double-write buffer.
 - [ ] **Checkpoints only happen on clean shutdown and after recovery**, so the WAL grows for the life of the process.
 - [ ] **Secondary-index hash collisions**: two emails with the same CRC32 share one index slot, so the older row is no longer reachable by email (lookups detect the mismatch and report "not found" rather than returning the wrong row). Next: collision chaining.
-- [ ] **Internal-node splitting** is not implemented; the tree is two levels deep and raises when the root is full.
+- [x] **Internal-node splitting** is implemented recursively, including parent-pointer updates and replay after a crash; the existing 5,000-page pager cap still bounds each file.
 - [ ] **`os.fsync` is only as strong as the platform makes it** — on macOS it does not force the drive's write cache (`F_FULLFSYNC` would). Tests cover process death, not power loss.
 - [ ] Single-threaded, single-process; no concurrency control or locking.
 - [ ] Insert-only, fixed schema (`id, username, email`), equality lookups — no updates, deletes, SQL parser or range queries.

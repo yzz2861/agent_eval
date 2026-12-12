@@ -60,6 +60,14 @@ class BTree:
             struct.pack_into("I", node, off, c["key"])
             struct.pack_into("I", node, off + 4, c["ptr"])
 
+    def _new_page(self):
+        page_num = self.pager.num_pages
+        return page_num, self.pager.get_page(page_num)
+
+    def _set_parent(self, page_num, parent_page_num):
+        node = self.pager.get_page(page_num)
+        struct.pack_into("I", node, self.OFF_PARENT, parent_page_num)
+
     # --- core ---
     def find_leaf_page(self, key):
         page_num = 0
@@ -138,8 +146,63 @@ class BTree:
                 break
 
         if len(cells) > self.max_internal_cells:
-            raise RuntimeError("internal node is full: splitting internal nodes is not implemented")
+            self._split_internal(page_num, cells)
+            return
         self._write_internal(node, cells)
+
+    def _split_internal(self, page_num, cells=None):
+        node = self.pager.get_page(page_num)
+        if cells is None:
+            cells = self._read_internal(node)
+
+        if struct.unpack_from("B", node, self.OFF_ROOT)[0]:
+            self._split_root_internal(node, cells)
+            return
+
+        parent_page = struct.unpack_from("I", node, self.OFF_PARENT)[0]
+        split_at = len(cells) // 2
+        left_cells = cells[:split_at]
+        right_cells = cells[split_at:]
+
+        self._write_internal(node, left_cells)
+        right_page, right_node = self._new_page()
+        self._init_internal(right_node)
+        self._write_internal(right_node, right_cells)
+        struct.pack_into("I", right_node, self.OFF_PARENT, parent_page)
+
+        for cell in left_cells:
+            self._set_parent(cell["ptr"], page_num)
+        for cell in right_cells:
+            self._set_parent(cell["ptr"], right_page)
+
+        self._insert_internal(parent_page, left_cells[-1]["key"], page_num, right_page)
+
+    def _split_root_internal(self, root_node, cells):
+        split_at = len(cells) // 2
+        left_cells = cells[:split_at]
+        right_cells = cells[split_at:]
+
+        left_page, left_node = self._new_page()
+        left_node[:] = root_node[:]
+        struct.pack_into("B", left_node, self.OFF_ROOT, 0)
+        self._write_internal(left_node, left_cells)
+        struct.pack_into("I", left_node, self.OFF_PARENT, 0)
+
+        right_page, right_node = self._new_page()
+        self._init_internal(right_node)
+        self._write_internal(right_node, right_cells)
+        struct.pack_into("I", right_node, self.OFF_PARENT, 0)
+
+        for cell in left_cells:
+            self._set_parent(cell["ptr"], left_page)
+        for cell in right_cells:
+            self._set_parent(cell["ptr"], right_page)
+
+        self._init_internal(root_node, is_root=True)
+        self._write_internal(root_node, [
+            {"key": left_cells[-1]["key"], "ptr": left_page},
+            {"key": MAX_INT_KEY, "ptr": right_page},
+        ])
 
     def close(self):
         self.pager.close()

@@ -23,6 +23,7 @@ class Pager:
         self.file_length = os.path.getsize(filename)
         self.num_pages = -(-self.file_length // PAGE_SIZE)
         self.pages = [None] * MAX_PAGES
+        self.pages_read = 0
 
     def get_page(self, page_num):
         if page_num >= MAX_PAGES:
@@ -32,6 +33,7 @@ class Pager:
                 self.file.seek(page_num * PAGE_SIZE)
                 data = self.file.read(PAGE_SIZE)
                 self.pages[page_num] = bytearray(data.ljust(PAGE_SIZE, b"\x00"))
+                self.pages_read += 1
             else:
                 self.pages[page_num] = bytearray(PAGE_SIZE)
                 self.num_pages = page_num + 1
