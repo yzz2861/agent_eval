@@ -405,3 +405,99 @@ class AsyncFIFOSimCase(FHDLTestCase):
     def test_async_buffered_fifo_level_empty(self):
         fifo = AsyncFIFOBuffered(width=32, depth=9, r_domain="read", w_domain="write")
         self.check_async_fifo_level(fifo, fill_in=0, expected_level=0, read=True)
+
+
+class AsyncFIFOResetSimCase(FHDLTestCase):
+    class Top(Elaboratable):
+        def __init__(self):
+            self.cd_r = ClockDomain("read")
+            self.cd_w = ClockDomain("write")
+            self.fifo = AsyncFIFOBuffered(width=8, depth=17,
+                                         r_domain="read", w_domain="write")
+
+        def elaborate(self, platform):
+            m = Module()
+            m.domains += [self.cd_r, self.cd_w]
+            m.submodules.fifo = self.fifo
+            return m
+
+    def check_reset(self, reset):
+        top = self.Top()
+        fifo = top.fifo
+
+        async def testbench(ctx):
+            ctx.set(top.cd_r.rst, 1)
+            ctx.set(top.cd_w.rst, 1)
+            for _ in range(4):
+                await ctx.tick("write")
+            for _ in range(3):
+                await ctx.tick("read")
+            ctx.set(top.cd_r.rst, 0)
+            ctx.set(top.cd_w.rst, 0)
+            for _ in range(3):
+                await ctx.tick("read")
+
+            for i in range(17):
+                ctx.set(fifo.w_data, i)
+                ctx.set(fifo.w_en, 1)
+                _, _, w_rdy = await ctx.tick("write").sample(fifo.w_rdy)
+                self.assertTrue(w_rdy)
+            ctx.set(fifo.w_en, 0)
+            for _ in range(4):
+                await ctx.tick("read")
+
+            if reset == "write":
+                ctx.set(top.cd_w.rst, 1)
+                for _ in range(3):
+                    await ctx.tick("write")
+                for _ in range(4):
+                    await ctx.tick("read")
+                    self.assertEqual(ctx.get(fifo.r_rdy), 0)
+                    self.assertEqual(ctx.get(fifo.r_level), 0)
+                ctx.set(top.cd_w.rst, 0)
+
+                for i in range(17):
+                    ctx.set(fifo.w_data, 100 + i)
+                    ctx.set(fifo.w_en, 1)
+                    _, _, w_rdy = await ctx.tick("write").sample(fifo.w_rdy)
+                    self.assertTrue(w_rdy)
+                ctx.set(fifo.w_en, 0)
+                for _ in range(4):
+                    await ctx.tick("read")
+                expected = list(range(100, 117))
+            else:
+                if reset == "read":
+                    ctx.set(top.cd_r.rst, 1)
+                    for _ in range(2):
+                        await ctx.tick("read")
+                        self.assertEqual(ctx.get(fifo.r_rdy), 1)
+                        self.assertEqual(ctx.get(fifo.r_level), 17)
+                    ctx.set(top.cd_r.rst, 0)
+                    for _ in range(4):
+                        await ctx.tick("read")
+                expected = list(range(17))
+
+            received = []
+            ctx.set(fifo.r_en, 1)
+            for _ in range(40):
+                _, _, r_rdy, r_data = \
+                    await ctx.tick("read").sample(fifo.r_rdy, fifo.r_data)
+                if r_rdy:
+                    received.append(r_data)
+            ctx.set(fifo.r_en, 0)
+            self.assertEqual(received, expected)
+
+        simulator = Simulator(top)
+        simulator.add_clock(Period(ns=10), domain="write")
+        simulator.add_clock(Period(ns=17), domain="read")
+        simulator.add_testbench(testbench)
+        simulator.run()
+
+    def test_no_reset_depth_17(self):
+        self.check_reset(None)
+
+    def test_read_reset_preserves_data(self):
+        self.check_reset("read")
+
+    def test_write_reset_flushes_data(self):
+        self.check_reset("write")

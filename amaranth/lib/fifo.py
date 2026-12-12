@@ -489,12 +489,13 @@ class AsyncFIFO(Elaboratable, FIFOInterface):
         rst_cdc = m.submodules.rst_cdc = \
             AsyncFFSynchronizer(w_rst, r_rst, o_domain=self._r_domain)
 
-        # Decode Gray code counter synchronized from write domain to overwrite binary
-        # counter in read domain.
+        # The write counters are reset to zero by the write-domain reset, so reset the read
+        # counters to zero as well. This also preserves entries written after the write reset
+        # was released but before the read domain observed it.
         with m.If(r_rst):
             m.d.comb += r_empty.eq(1)
-            m.d[self._r_domain] += consume_r_gry.eq(produce_r_gry)
-            m.d[self._r_domain] += consume_r_bin.eq(_gray_decode(produce_r_gry))
+            m.d[self._r_domain] += consume_r_gry.eq(0)
+            m.d[self._r_domain] += consume_r_bin.eq(0)
             m.d[self._r_domain] += self.r_rst.eq(1)
         with m.Else():
             m.d[self._r_domain] += self.r_rst.eq(0)
@@ -572,18 +573,38 @@ class AsyncFIFOBuffered(Elaboratable, FIFOInterface):
             fifo.w_en.eq(self.w_en),
         ]
 
+        # The output buffer is part of the read domain, but its contents are FIFO data and must
+        # survive a read domain reset. It is explicitly cleared when a write domain reset
+        # propagates to the read domain.
+        r_valid = Signal(reset_less=True)
+        m.d.comb += self.r_rdy.eq(r_valid & ~fifo.r_rst)
+
         r_consume_buffered = Signal()
         m.d.comb += r_consume_buffered.eq((self.r_rdy - self.r_en) & self.r_rdy)
-        m.d[self._r_domain] += self.r_level.eq(fifo.r_level + r_consume_buffered)
+        r_level_reg = Signal(range(self.depth + 1), reset_less=True)
+        with m.If(fifo.r_rst):
+            m.d[self._r_domain] += r_level_reg.eq(0)
+        with m.Else():
+            m.d[self._r_domain] += r_level_reg.eq(fifo.r_level + r_consume_buffered)
+        m.d.comb += self.r_level.eq(Mux(fifo.r_rst, 0, r_level_reg))
 
         w_consume_buffered = Signal()
-        m.submodules.consume_buffered_cdc = FFSynchronizer(r_consume_buffered, w_consume_buffered, o_domain=self._w_domain, stages=4)
-        m.d.comb += self.w_level.eq(fifo.w_level + w_consume_buffered)
+        m.submodules.consume_buffered_cdc = \
+            FFSynchronizer(r_consume_buffered, w_consume_buffered, o_domain=self._w_domain,
+                           stages=4, reset_less=False)
+        w_rst = ResetSignal(domain=self._w_domain, allow_reset_less=True)
+        m.d.comb += self.w_level.eq(fifo.w_level + Mux(w_rst, 0, w_consume_buffered))
 
-        with m.If(self.r_en | ~self.r_rdy):
+        with m.If(fifo.r_rst):
+            m.d[self._r_domain] += [
+                self.r_data.eq(0),
+                r_valid.eq(0),
+                self.r_rst.eq(1),
+            ]
+        with m.Elif(self.r_en | ~r_valid):
             m.d[self._r_domain] += [
                 self.r_data.eq(fifo.r_data),
-                self.r_rdy.eq(fifo.r_rdy),
+                r_valid.eq(fifo.r_rdy),
                 self.r_rst.eq(fifo.r_rst),
             ]
             m.d.comb += [
