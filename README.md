@@ -43,6 +43,10 @@ flowchart TD
 
 **Checkpoints.** Data files are never modified in place. At a checkpoint (clean shutdown, or the end of recovery) the pager writes every page to a new file, `fsync`s it, and renames it over the old one; only after both trees are on disk is the WAL truncated. So the files on disk are always a complete tree from *some* checkpoint, never a half-written mix.
 
+**Read-only snapshots.** `Database.open_read_only(path)` (or `Database(path, read_only=True)`) captures the committed state at open: it pins the current primary/index file descriptors, replays only the committed WAL prefix in memory, and never writes or checkpoints. Because checkpoint renames leave the pinned inodes untouched, the same snapshot remains readable even for pages first touched later. A reader closes without writing a byte to either data file, so it cannot overwrite rows another process committed.
+
+**Process coordination.** Readers take a shared advisory lock on the directory only while they open their snapshot. Writers take the exclusive lock for the WAL/apply/commit sequence and again for the two-file checkpoint, so a reader never sees a primary tree from one checkpoint paired with an index from another.
+
 **Recovery.** After a crash the data files hold the last checkpoint and the WAL holds everything since. On startup PyDB redoes every transaction that has a `COMMIT` record, in order, and drops any `START` without one. Replay is idempotent (inserting an existing key replaces it), so a crash in the middle of a checkpoint or in the middle of recovery is handled by simply doing it again.
 
 ## How it works
@@ -63,9 +67,10 @@ pip install pytest
 pytest
 ```
 
-20 tests, run in CI on Python 3.9 and 3.12. The ones that matter most:
+23 tests, run in CI on Python 3.9 and 3.12. The ones that matter most:
 
 - **`kill -9` mid-workload** (`tests/test_crash_recovery.py`): a child process inserts rows and acknowledges each on stdout; the test sends `SIGKILL` after 1, 40 and 250 acknowledgements, reopens the database and asserts that every acknowledged insert is present through both trees, and that at most the one in-flight insert exists beyond that — whole or absent, never partial.
+- **Snapshot isolation across processes** (`tests/test_read_snapshot.py`): a reader opened before an import keeps the exact same rows through both indexes, a new handle sees the imported rows, and closing the reader leaves the primary and index file sizes unchanged.
 - **Crash inside a checkpoint**: the process is killed between checkpointing the two trees, and again after both but before the WAL is truncated. All 300 rows must come back.
 - **WAL edge cases** (`tests/test_wal.py`): a `START` with no `COMMIT` is discarded; a torn final record is ignored; a second restart after recovery has nothing left to redo.
 - **B-Tree** (`tests/test_btree.py`): 600 random keys across many leaf splits, replace-on-duplicate, persistence across a checkpoint and reopen.
@@ -105,6 +110,17 @@ Result: (1, 'anirudh', 'anirudh@example.com')
 db > .exit
 ```
 
+Query-only process (never opens the data files for writing):
+
+```python
+from pydb import Database
+
+reader = Database.open_read_only(".")   # or Database(".", read_only=True)
+print(reader.get(1))
+print(reader.find_by_email("anirudh@example.com"))
+reader.close()                          # no checkpoint, no data-file writes
+```
+
 To see crash recovery in action: insert a few rows, `kill -9` the process instead of typing `.exit`, and start it again — PyDB prints `CRASH DETECTED. Recovered N committed txns from the WAL.` and the rows are there.
 
 ## Project structure
@@ -139,7 +155,7 @@ Being honest about scope is part of the exercise:
 - [ ] **Secondary-index hash collisions**: two emails with the same CRC32 share one index slot, so the older row is no longer reachable by email (lookups detect the mismatch and report "not found" rather than returning the wrong row). Next: collision chaining.
 - [ ] **Internal-node splitting** is not implemented; the tree is two levels deep and raises when the root is full.
 - [ ] **`os.fsync` is only as strong as the platform makes it** — on macOS it does not force the drive's write cache (`F_FULLFSYNC` would). Tests cover process death, not power loss.
-- [ ] Single-threaded, single-process; no concurrency control or locking.
+- [ ] Writers should not run concurrently; multiple read-only snapshot handles are supported.
 - [ ] Insert-only, fixed schema (`id, username, email`), equality lookups — no updates, deletes, SQL parser or range queries.
 
 ## What I learned

@@ -9,8 +9,9 @@ MAX_INT_KEY = 4294967295
 
 
 class BTree:
-    def __init__(self, filename, val_size):
+    def __init__(self, filename, val_size, read_only=False):
         self.val_size = val_size
+        self.read_only = read_only
         self.key_size = 4
         self.leaf_cell_size = self.key_size + self.val_size
         self.internal_cell_size = 8
@@ -20,7 +21,7 @@ class BTree:
         self.max_leaf_cells = (PAGE_SIZE - self.header_size) // self.leaf_cell_size
         self.max_internal_cells = (PAGE_SIZE - self.header_size) // self.internal_cell_size
 
-        self.pager = Pager(filename)
+        self.pager = Pager(filename, read_only=read_only)
         if self.pager.file_length == 0:
             self._init_leaf(self.pager.get_page(0), is_root=True)
 

@@ -4,6 +4,7 @@ import struct
 import zlib
 
 from .btree import BTree, MAX_INT_KEY
+from .locking import directory_lock
 from .wal import WAL
 
 DB_FILE_NAME = "mydb.db"
@@ -37,17 +38,67 @@ def _failpoint(name):
 
 
 class Database:
-    def __init__(self, directory="."):
-        self.rows = BTree(os.path.join(directory, DB_FILE_NAME), ROW_SIZE)
-        self.index = BTree(os.path.join(directory, IDX_FILE_NAME), 4)
-        self.wal = WAL(os.path.join(directory, WAL_FILE_NAME))
-        self.recovered = self._recover()
+    def __init__(self, directory=".", read_only=False, readonly=None, mode=None):
+        self.directory = directory
+        if readonly is not None:
+            read_only = bool(readonly)
+        if mode in ("ro", "r", "read", "read-only", "readonly"):
+            read_only = True
+        self.read_only = bool(read_only)
+        self._dirty = False
+        self._closed = False
+
+        # A reader holds the shared lock just long enough to capture a
+        # consistent pair of files and a stable WAL prefix. A writable open
+        # also replays and checkpoints under the exclusive lock.
+        with directory_lock(directory, exclusive=not self.read_only):
+            self.rows = BTree(os.path.join(directory, DB_FILE_NAME), ROW_SIZE, read_only=self.read_only)
+            self.index = BTree(os.path.join(directory, IDX_FILE_NAME), 4, read_only=self.read_only)
+            self.wal = WAL(os.path.join(directory, WAL_FILE_NAME), read_only=self.read_only)
+            self.recovered = self._recover_locked()
+
+    @property
+    def is_read_only(self):
+        return self.read_only
+
+    @property
+    def readonly(self):
+        return self.read_only
+
+    @classmethod
+    def open_read_only(cls, directory="."):
+        return cls(directory, read_only=True)
+
+    @classmethod
+    def open_readonly(cls, directory="."):
+        return cls(directory, read_only=True)
+
+    @classmethod
+    def open_read(cls, directory="."):
+        return cls(directory, read_only=True)
+
+    @classmethod
+    def open_snapshot(cls, directory="."):
+        return cls(directory, read_only=True)
+
+    def snapshot(self, directory=None):
+        """Open a read-only view of the latest committed state."""
+        return Database(directory or self.directory, read_only=True)
+
+    read_snapshot = snapshot
+    open_snapshot_handle = snapshot
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
 
     def _apply(self, row_id, username, email):
         self.rows.insert(row_id, serialize_row(row_id, username, email))
         self.index.insert(hash_email(email), struct.pack("I", row_id))
 
-    def _recover(self):
+    def _recover_locked(self):
         """Redo every committed insert since the last checkpoint; drop uncommitted ones.
 
         Data files only change at a checkpoint, so after a crash they hold the last
@@ -56,21 +107,25 @@ class Database:
         pending = self.wal.committed()
         for data in pending:
             self._apply(data["id"], data["user"], data["email"])
-        if os.path.getsize(self.wal.filename):
-            self.checkpoint()
+        if not self.read_only and self.wal.size():
+            self._checkpoint_locked()
         return len(pending)
 
     def insert(self, row_id, username, email):
+        if self.read_only:
+            raise RuntimeError("cannot insert through a read-only database handle")
         if not 0 <= row_id <= MAX_INT_KEY:
             raise ValueError("id must fit in an unsigned 32-bit integer")
         if len(username.encode("utf-8")) > USERNAME_SIZE or len(email.encode("utf-8")) > EMAIL_SIZE:
             raise ValueError(f"username is limited to {USERNAME_SIZE} bytes and email to {EMAIL_SIZE}")
-        if self.rows.search(row_id) is not None:
-            raise KeyError(f"duplicate id {row_id}")
+        with directory_lock(self.directory, exclusive=True):
+            if self.rows.search(row_id) is not None:
+                raise KeyError(f"duplicate id {row_id}")
 
-        txn_id = self.wal.log_start(row_id, username, email)  # 1. log first
-        self._apply(row_id, username, email)                  # 2. change pages in memory
-        self.wal.log_commit(txn_id)                           # 3. durable from here
+            txn_id = self.wal.log_start(row_id, username, email)  # 1. log first
+            self._apply(row_id, username, email)                  # 2. change pages in memory
+            self.wal.log_commit(txn_id)                           # 3. durable from here
+            self._dirty = True
 
     def get(self, row_id):
         row = self.rows.search(row_id)
@@ -90,14 +145,53 @@ class Database:
         A crash anywhere in here is safe: the WAL is still intact and replay is
         idempotent, so recovery just redoes it on top of whichever files made it.
         """
+        if self.read_only:
+            raise RuntimeError("cannot checkpoint through a read-only database handle")
+        with directory_lock(self.directory, exclusive=True):
+            self._checkpoint_locked()
+            self._dirty = False
+
+    def _checkpoint_locked(self):
         self.rows.pager.checkpoint()
+        _failpoint("after_rows_checkpoint")
+        _failpoint("after_primary_checkpoint")
         _failpoint("between_checkpoints")
+        _failpoint("between_data_and_index")
         self.index.pager.checkpoint()
+        _failpoint("after_index_checkpoint")
+        _failpoint("after_both_checkpoints")
         _failpoint("before_wal_truncate")
         self.wal.truncate()
 
     def close(self):
-        self.checkpoint()
-        self.rows.close()
-        self.index.close()
-        self.wal.close()
+        if self._closed:
+            return
+        try:
+            if not self.read_only and self._dirty:
+                with directory_lock(self.directory, exclusive=True):
+                    self._checkpoint_locked()
+                    self._dirty = False
+        finally:
+            self.rows.close()
+            self.index.close()
+            self.wal.close()
+            self._closed = True
+
+
+class ReadOnlyDatabase(Database):
+    """Compatibility alias for an explicitly read-only database handle."""
+
+    def __init__(self, directory=".", **options):
+        super().__init__(directory, read_only=True)
+
+
+Snapshot = ReadOnlyDatabase
+
+
+def open_read_only(directory="."):
+    """Open a read-only snapshot of the committed state in *directory*."""
+    return Database(directory, read_only=True)
+
+
+open_readonly = open_read_only
+open_snapshot = open_read_only

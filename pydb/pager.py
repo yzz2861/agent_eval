@@ -1,4 +1,5 @@
 """Page cache. The only component that reads or writes a data file."""
+import io
 import os
 
 PAGE_SIZE = 8192
@@ -15,12 +16,17 @@ def fsync_dir(path):
 
 
 class Pager:
-    def __init__(self, filename):
+    def __init__(self, filename, read_only=False):
         self.filename = filename
-        if not os.path.exists(filename):
+        self.read_only = read_only
+        exists = os.path.exists(filename)
+        if not exists and not read_only:
             open(filename, "wb").close()
-        self.file = open(filename, "rb")
-        self.file_length = os.path.getsize(filename)
+            exists = True
+        # A read-only handle for a database that has never been written is a
+        # snapshot of an empty tree; don't create a data file just to open it.
+        self.file = open(filename, "rb") if exists else io.BytesIO(b"")
+        self.file_length = os.path.getsize(filename) if exists else 0
         self.num_pages = -(-self.file_length // PAGE_SIZE)
         self.pages = [None] * MAX_PAGES
 
@@ -43,6 +49,9 @@ class Pager:
         The file on disk is therefore always a complete, consistent tree: either
         the previous checkpoint or this one, never a half-written mix of both.
         """
+        if self.read_only:
+            raise RuntimeError("a read-only pager cannot checkpoint")
+
         # ponytail: rewrites the whole file, O(database size). Track dirty pages
         # and add a double-write buffer once files outgrow memory.
         tmp = self.filename + ".tmp"

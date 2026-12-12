@@ -4,13 +4,19 @@ import os
 
 
 class WAL:
-    def __init__(self, filename):
+    def __init__(self, filename, read_only=False):
         self.filename = filename
-        self.file = open(filename, "a+")
+        self.read_only = read_only
+        if read_only:
+            self.file = open(filename, "r") if os.path.exists(filename) else None
+        else:
+            self.file = open(filename, "a+")
         self.txn_counter = max((e["txn_id"] for e in self._entries()), default=0)
 
     def _entries(self):
         """Yield well-formed records, stopping at a torn tail left by a crash mid-append."""
+        if self.file is None:
+            return
         self.file.seek(0)
         for line in self.file:
             try:
@@ -19,6 +25,8 @@ class WAL:
                 return
 
     def _append(self, entry):
+        if self.read_only:
+            raise RuntimeError("a read-only WAL cannot be appended")
         self.file.write(json.dumps(entry) + "\n")
         self.file.flush()
         os.fsync(self.file.fileno())
@@ -44,10 +52,16 @@ class WAL:
 
     def truncate(self):
         """Drop the log. Only safe right after every data file has been checkpointed."""
+        if self.read_only:
+            raise RuntimeError("a read-only WAL cannot be truncated")
         self.file.truncate(0)
         self.file.flush()
         os.fsync(self.file.fileno())
         self.txn_counter = 0
 
     def close(self):
-        self.file.close()
+        if self.file is not None:
+            self.file.close()
+
+    def size(self):
+        return os.path.getsize(self.filename) if os.path.exists(self.filename) else 0
